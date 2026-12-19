@@ -9,8 +9,9 @@ import { cardTilt as vCardTilt } from '../../ui/motionDirectives'
 
 const props = defineProps<{ getCsrf: () => Promise<Record<string, string>>; ownerId?: number; libraryId?: number | null }>()
 const emit = defineEmits<{ changed: []; 'identity-expired': [] }>()
+const readinessVersion = ref(0)
 const work = useModelConfigurations(props.getCsrf, {
-  changed: () => emit('changed'), identityExpired: () => emit('identity-expired'),
+  changed: () => { readinessVersion.value++; emit('changed') }, identityExpired: () => emit('identity-expired'),
 })
 const { purpose, profiles, models, modelOptions, busy, error, notice, form, overview, overviewState, overviewComplete, presets, batchProgress } = work
 
@@ -21,11 +22,21 @@ const purposeLabels: Array<{ id: ModelPurpose; label: string; short: string }> =
   { id: 'graph', label: '图谱抽取模型', short: '图谱' },
   { id: 'rerank', label: '重排模型', short: '重排' },
 ]
-const allPurposes = computed(() => purposeLabels.filter(item => work.enabledPurposes.value.includes(item.id)))
+const allPurposes = computed(() => purposeLabels.filter(item => work.enabledPurposes.value.includes(item.id))
+  .map(item => {
+    const card = work.modelCard(item.id)
+    // Keep deployment details in the full label, outside the single-line overview.
+    const name = card.managed ? card.label.replace(/ GPU BF16$/, '') || card.label : card.label
+    return { ...item, card, name }
+  }))
+const embedding = computed(() => purpose.value === 'embedding' && overviewState.value.embedding === 'ready'
+  ? overview.value.embedding?.effectiveEmbedding : undefined)
+const separateBinding = computed(() => embedding.value?.managed || embedding.value?.status === 'unavailable')
+const selectedLabel = computed(() => form.value.model ? work.modelLabel(form.value.model) : embedding.value?.label)
 
 const purposeNote: Record<ModelPurpose, string> = {
   chat: '填写 API 地址与 Key，点击「获取并选择模型」弹出列表批量勾选；选中的都会验证开放并出现在聊天模型菜单中。',
-  embedding: '切换后相关资料需要重新索引；原文件和共享关系保留。',
+  embedding: '',
   classification: '用于上传后的自动归属分类；未启用时沿用对话模型。',
   graph: '文件发布后立即抽取实体、别名与关系，每晚合并重复实体；文件内容会发送到该模型，停用即停止抽取。',
   rerank: '检索时对候选证据重新排序，只把最相关的若干条交给对话模型；未启用时按混合检索原顺序。',
@@ -40,6 +51,7 @@ const presetName = ref('')
 const renamingId = ref<string | null>(null)
 const renamingName = ref('')
 const showLegacySelect = ref(false)
+watch([purpose, () => props.ownerId], () => { showLegacySelect.value = false; catalogOpen.value = false })
 
 const sortedProfiles = computed(() => {
   return [...profiles.value].sort((a, b) => {
@@ -92,7 +104,7 @@ function presetSummary(preset: ModelPreset) {
   const parts: string[] = []
   if (preset.bindings.chat) parts.push(`对话: ${preset.bindings.chat.label}`)
   if (preset.openChatProfileIds.length > 1) parts.push(`+${preset.openChatProfileIds.length - 1} 开放`)
-  if (preset.bindings.embedding) parts.push(`向量: ${preset.bindings.embedding.label}`)
+  if (preset.bindings.embedding && !work.skipPresetBinding('embedding')) parts.push(`向量: ${preset.bindings.embedding.label}`)
   if (preset.bindings.rerank) parts.push(`重排: ${preset.bindings.rerank.label}`)
   if (preset.bindings.graph) parts.push(`图谱: ${preset.bindings.graph.label}`)
   return parts.join(' · ') || '空搭配'
@@ -100,8 +112,8 @@ function presetSummary(preset: ModelPreset) {
 
 function isPresetActive(preset: ModelPreset) {
   if (!overviewComplete.value) return false
-  const keys = allPurposes.value.map(p => p.id)
-  const hasAny = keys.some(k => preset.bindings[k] !== null)
+  const keys = allPurposes.value.map(p => p.id).filter(k => !work.skipPresetBinding(k))
+  const hasAny = keys.some(k => !!preset.bindings[k])
   if (!hasAny) return false
   return keys.every(k => {
     const target = preset.bindings[k]
@@ -111,6 +123,7 @@ function isPresetActive(preset: ModelPreset) {
 }
 
 async function refreshAll() {
+  readinessVersion.value++
   await Promise.all([work.refresh(), work.loadAllPurposesOverview(purpose.value)])
 }
 
@@ -150,18 +163,16 @@ onUnmounted(() => {
 
       <div class="overview-grid ws-stagger" role="group" aria-label="各用途当前绑定">
         <button v-for="item in allPurposes" :key="item.id" v-card-tilt="{ maxTilt: 6, shift: 3 }" type="button" class="overview-chip"
-          :class="{ 'is-active': purpose === item.id, 'is-ready': !!overview[item.id]?.activeProfile }"
+          :class="{ 'is-active': purpose === item.id, 'is-ready': item.card.configured }"
           @click="work.changePurpose(item.id)">
           <span class="overview-chip-top">
             <span class="overview-dot" aria-hidden="true"></span>
             <span class="overview-kind">{{ item.short }}</span>
-            <span v-if="item.id === 'chat' && (overview.chat?.openCount ?? 0) > 0" class="overview-count">
+            <span v-if="item.id === 'chat' && overviewState.chat === 'ready' && (overview.chat?.openCount ?? 0) > 0" class="overview-count">
               {{ overview.chat?.openCount }} 开放
             </span>
           </span>
-          <strong class="overview-model">
-            {{ overviewState[item.id] === 'error' ? '读取失败，点击重试' : overviewState[item.id] === 'loading' ? '读取中…' : overview[item.id]?.activeProfile?.label || '未配置' }}
-          </strong>
+          <strong class="overview-model" :title="item.card.label">{{ item.name }}</strong>
         </button>
       </div>
 
@@ -211,13 +222,13 @@ onUnmounted(() => {
           <div class="model-card-head">
             <div>
               <h2 id="model-service-heading">{{ allPurposes.find(p => p.id === purpose)?.label }} · 服务连接</h2>
-              <p class="muted model-note">{{ purposeNote[purpose] }}</p>
+              <p v-if="purposeNote[purpose]" class="muted model-note">{{ purposeNote[purpose] }}</p>
             </div>
             <span class="ws-badge">{{ purposeTag[purpose] }}</span>
           </div>
 
           <form @submit.prevent="work.save()">
-            <fieldset :disabled="busy">
+            <fieldset :disabled="busy || overviewState[purpose] !== 'ready'">
               <div class="model-field-grid">
                 <label>API 地址
                   <input v-model="form.endpoint" type="url" placeholder="https://api.example.com/v1" required maxlength="500" @input="work.credentialsChanged">
@@ -232,7 +243,7 @@ onUnmounted(() => {
               <div class="model-fetch-bar">
                 <div class="model-fetch-status">
                   <span v-if="models.length" class="ws-badge green">已获取 {{ models.length }} 个模型</span>
-                  <span v-else-if="form.model" class="muted">当前：<strong>{{ work.modelLabel(form.model) }}</strong></span>
+                  <span v-else-if="selectedLabel" class="muted">已选模型 <strong>{{ selectedLabel }}</strong></span>
                   <span v-else class="muted">填好地址与 Key 后一键获取模型列表</span>
                 </div>
                 <div class="model-actions">
@@ -243,7 +254,7 @@ onUnmounted(() => {
                 </div>
               </div>
 
-              <details class="model-quick-manual" :open="showLegacySelect || (work.isRegistered(form.model) && purpose === 'embedding')" @toggle="showLegacySelect = ($event.target as HTMLDetailsElement).open">
+              <details class="model-quick-manual" :open="showLegacySelect" @toggle="showLegacySelect = ($event.target as HTMLDetailsElement).open">
                 <summary>单模型快速切换 / 已登记模型</summary>
                 <div class="model-quick-body">
                   <label>模型
@@ -255,7 +266,7 @@ onUnmounted(() => {
                   </label>
                   <div class="model-actions">
                     <button v-if="purpose === 'chat'" type="button" :disabled="!models.includes(form.model)" @click="work.save('open')">验证并开放</button>
-                    <button class="secondary" type="submit" :disabled="!models.includes(form.model)">{{ purpose === 'chat' ? '验证并设为默认' : '验证并启用' }}</button>
+                    <button class="secondary" type="submit" :disabled="!models.includes(form.model)">{{ separateBinding ? '验证并保存' : purpose === 'chat' ? '验证并设为默认' : '验证并启用' }}</button>
                   </div>
                 </div>
               </details>
@@ -263,17 +274,18 @@ onUnmounted(() => {
           </form>
         </section>
 
-        <section v-if="profiles.length" class="model-card" aria-labelledby="model-profiles-heading">
+        <section v-if="profiles.length && overviewState[purpose] === 'ready'" class="model-card" aria-labelledby="model-profiles-heading">
           <div class="model-card-head">
             <h2 id="model-profiles-heading">{{ purpose === 'chat' ? '已保存与已开放模型' : '已保存的模型' }}</h2>
             <span class="muted model-count-note">共 {{ profiles.length }} 项</span>
           </div>
           <ul class="model-profiles" aria-label="已保存的模型">
-            <li v-for="profile in sortedProfiles" :key="profile.id" :class="{ 'is-current': work.isCurrent(profile.id) }">
+            <li v-for="profile in sortedProfiles" :key="profile.id" :class="{ 'is-current': !separateBinding && work.isCurrent(profile.id) }">
               <div class="model-profile-info">
                 <span class="model-profile-name">
                   <strong>{{ profile.label }}</strong>
-                  <small class="ws-badge" :class="work.isCurrent(profile.id) ? 'green' : purpose === 'chat' && work.isOpen(profile.id) ? 'blue' : ''">
+                  <small v-if="separateBinding" class="ws-badge">{{ work.isCurrent(profile.id) ? '已绑定' : '未绑定' }}</small>
+                  <small v-else class="ws-badge" :class="work.isCurrent(profile.id) ? 'green' : purpose === 'chat' && work.isOpen(profile.id) ? 'blue' : ''">
                     {{ work.isCurrent(profile.id) ? (purpose === 'chat' ? '当前默认' : '当前启用') : purpose === 'chat' && work.isOpen(profile.id) ? '已开放' : '未启用' }}
                   </small>
                 </span>
@@ -282,8 +294,8 @@ onUnmounted(() => {
               <div class="model-actions">
                 <button type="button" class="quiet" :disabled="busy" @click="work.copy(profile)">填入编辑</button>
                 <button v-if="purpose === 'chat' && !work.isOpen(profile.id)" type="button" class="quiet" :disabled="busy" @click="work.operate(profile, 'open')">验证并开放</button>
-                <button v-if="!work.isCurrent(profile.id)" type="button" class="quiet" :disabled="busy" @click="work.operate(profile, 'activate')">{{ purpose === 'chat' ? '设为默认' : '启用' }}</button>
-                <button v-if="purpose === 'chat' ? work.isOpen(profile.id) || work.isCurrent(profile.id) : work.isCurrent(profile.id)" type="button" class="quiet danger" :disabled="busy" @click="work.operate(profile, 'disable')">停用</button>
+                <button v-if="!work.isCurrent(profile.id)" type="button" class="quiet" :disabled="busy" @click="work.operate(profile, 'activate')">{{ separateBinding ? '绑定' : purpose === 'chat' ? '设为默认' : '启用' }}</button>
+                <button v-if="purpose === 'chat' ? work.isOpen(profile.id) || work.isCurrent(profile.id) : work.isCurrent(profile.id)" type="button" class="quiet danger" :disabled="busy" @click="work.operate(profile, 'disable')">{{ separateBinding ? '解绑' : '停用' }}</button>
               </div>
             </li>
           </ul>
@@ -291,7 +303,7 @@ onUnmounted(() => {
       </div>
 
       <aside class="model-card model-aside">
-        <WorkspaceReadiness :owner-id="props.ownerId" @identity-expired="emit('identity-expired')" />
+        <WorkspaceReadiness :key="readinessVersion" :owner-id="props.ownerId" @identity-expired="emit('identity-expired')" />
         <p class="model-aside-note"><UiIcon name="shield" /><span>保存配置与部署检查分开呈现；搭配方案仅记录模型引用与开放列表，不保存 API Key。</span></p>
       </aside>
     </div>
@@ -303,7 +315,7 @@ onUnmounted(() => {
       :catalog="models"
       :profiles="profiles"
       :is-open="work.isOpen"
-      :is-current="work.isCurrent"
+      :is-current="id => !separateBinding && work.isCurrent(id)"
       :busy="busy"
       :progress="batchProgress"
       :model-label="work.modelLabel"
@@ -324,7 +336,7 @@ onUnmounted(() => {
 .preset-save-inline input { width: 180px; }
 .overview-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }
 .conversation-shell .overview-chip {
-  display: grid; gap: 6px; align-content: start; justify-items: start; min-width: 0; min-height: 64px;
+  display: grid; grid-template-columns: minmax(0, max-content); gap: 6px; align-content: start; justify-content: center; justify-items: start; min-width: 0; min-height: 64px;
   padding: 11px 13px; border: 1px solid color-mix(in srgb, var(--border) 78%, transparent);
   border-radius: 12px; background: color-mix(in srgb, var(--surface2) 55%, var(--surface));
   color: var(--text); text-align: left;
@@ -339,7 +351,10 @@ onUnmounted(() => {
 .overview-dot { width: 6px; height: 6px; border-radius: 50%; background: color-mix(in srgb, var(--muted) 42%, transparent); flex: none; }
 .overview-chip.is-ready .overview-dot { background: var(--green); }
 .overview-count { margin-left: auto; font-size: 10.5px; color: var(--primary); font-variant-numeric: tabular-nums; }
-.overview-model { width: 100%; font-size: 12.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.overview-model {
+  width: 100%; min-width: 0; font-size: 12.5px; font-weight: 600;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
 .preset-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; padding-top: 6px; border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent); }
 .preset-card {
   display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px;

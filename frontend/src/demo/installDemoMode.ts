@@ -166,6 +166,9 @@ export function installDemoMode(): boolean {
       ]
       return jsonResponse({
         purpose, activation_purposes,
+        ...(purpose === 'embedding' ? {
+          effective_embedding: { status: 'configured', managed: true, label: 'Demo · Vector' },
+        } : {}),
         results: entries.map(({ id, model, label }) => ({ id, model, label, purpose, endpoint: 'https://demo.example.test/v1' })),
         bindings: [{ purpose, profile_id: entries[0]!.id, revision: 1 }],
         availability: purpose === 'chat'

@@ -182,6 +182,8 @@ Open **管理 → 模型管理** (Administration → Models). Choose a purpose, 
 | Classification 分类 | `http://chat:8080` | `workspace-chat` | Reuse chat or choose a dedicated service |
 | Graph extraction 图谱 | `http://chat:8080` | `workspace-chat` | Activate only after approving this service to process document contents |
 
+**Check the embedding writer.** The embedding card identifies the model used to write new indexes. Registering a model alone leaves the card unconfigured. With a server-managed writer, changing the ordinary binding or applying a preset leaves the writer unchanged. If the card reports it as unavailable, check the deployment's writer settings and verification status. Existing indexes retain their respective retrieval bindings.
+
 For an existing provider use a URL reachable from the containers. Within each container, `127.0.0.1` refers to that container. Chat requires a compatible catalog and streaming API. Embedding and reranking endpoints must support their respective inference tasks. Enter API keys only in the administrative UI and keep them out of Git.
 
 **Decide what can leave the host.** Chat can receive questions and evidence. Embedding, reranking, classification and graph models receive relevant text. Use an external service only when you authorize that transfer. Public model origins start disabled. Set `MRA_ALLOWED_HTTPS_ORIGINS` to comma-separated HTTPS origins with explicit ports, such as `https://api.example.com:443`. Run `docker compose up -d` again. Keep paths and credentials out of the allowlist.

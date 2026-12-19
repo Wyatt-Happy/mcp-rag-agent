@@ -11,7 +11,8 @@ from django.contrib.auth import get_user_model
 from django.test import Client, TestCase, override_settings
 
 from conversation.models import Conversation
-from model_gateway.models import ModelConfiguration
+from model_gateway import configuration
+from model_gateway.models import ModelAvailability, ModelBinding, ModelConfiguration
 
 
 @override_settings(
@@ -106,6 +107,57 @@ class WorkspaceStartupTests(TestCase):
         self.assertEqual([entry['id'] for entry in sidebar.json()['results']], [own.pk])
         self.assertEqual(self.client.get(f'{history}{own.pk}/').json()['id'], own.pk)
         self.assertEqual(self.client.get(f'{history}{private.pk}/').status_code, 404)
+
+    def test_embedding_inventory_separates_the_effective_writer_from_editable_models(self):
+        self.install()
+        url = '/api/model-configurations/?purpose=embedding'
+        self.assertIn(self.client.get(url).status_code, (401, 403))
+        owner_id = self.login()
+        with patch('model_gateway.configuration.current_administrator', return_value=None):
+            self.assertEqual(self.client.get(url).status_code, 403)
+            self.assertEqual(self.client.get('/api/model-configurations/').status_code, 403)
+        contract = secrets.token_hex(32)
+        registration = secrets.token_hex(32)
+        self.enterContext(patch.object(configuration, 'EMBEDDING_GEMMA_GPU_CONTRACT', contract))
+        self.enterContext(patch.object(configuration, 'EMBEDDING_GEMMA_REGISTERED_CONTRACTS', (registration,)))
+        self.enterContext(patch('socket.socket.connect', side_effect=AssertionError('Unexpected model probe')))
+        empty = self.client.get(url).json()
+        self.assertTrue(empty['registered_models'])
+        self.assertEqual(empty['effective_embedding'], {'status': 'unconfigured', 'managed': False, 'label': None})
+        self.assertNotIn('effective_embedding', self.client.get('/api/model-configurations/').json())
+
+        def profile(name, **fields):
+            return ModelConfiguration.objects.create(
+                created_by_id=owner_id, label=name, purpose='embedding',
+                configuration={'label': name, 'purpose': 'embedding', 'model': name,
+                               'endpoint': f'https://{name}.example.invalid', **fields})
+
+        reader = profile('editable')
+        ModelBinding.objects.create(purpose='embedding', profile=reader, revision=1)
+        self.assertEqual(self.client.get(url).json()['effective_embedding'],
+                         {'status': 'configured', 'managed': False, 'label': reader.label})
+        writer = profile('writer', provider='sentence_transformers', contract_sha256=contract, quantization='bf16')
+        ModelBinding.objects.create(purpose='embedding_write', profile=writer, revision=1)
+        unavailable = {'status': 'unavailable', 'managed': True, 'label': None}
+        self.assertEqual(self.client.get(url).json()['effective_embedding'], unavailable)
+        configuration._open_verified_profile(writer, embedding_write=True)
+        data = self.client.get(url).json()
+        self.assertEqual(data['effective_embedding'], {'status': 'configured', 'managed': True, 'label': writer.label})
+        self.assertEqual(data['current']['profile_id'], reader.pk)
+        self.assertEqual([row['id'] for row in data['results']], [reader.pk])
+        self.assertNotIn(writer.pk, [row['profile_id'] for row in data['availability']])
+        for private in ('embedding_write', 'secret_ref', 'dependency_digest', writer.configuration['endpoint'], contract):
+            self.assertNotIn(private, repr(data))
+        readiness = self.client.get('/api/management/readiness/').json()['checks']
+        check = next(item for item in readiness if item['code'] == 'embedding_model')
+        self.assertTrue(check['configured'])
+        self.assertIn(writer.label, check['message'])
+        ModelAvailability.objects.filter(profile=writer).update(is_open=False)
+        self.assertEqual(self.client.get(url).json()['effective_embedding'], unavailable)
+        with patch.object(configuration, 'EMBEDDING_GEMMA_GPU_CONTRACT', ''):
+            data = self.client.get(url).json()
+            self.assertEqual(data['effective_embedding'], unavailable)
+            self.assertEqual([row['id'] for row in data['results']], [reader.pk])
 
     @override_settings(MCP_RAG_MODEL_ENDPOINT='', MCP_RAG_MODEL_NAME='', MCP_RAG_MODEL_ALLOWED_PUBLIC_ORIGINS=())
     def test_setup_is_offline_then_only_contacts_the_configured_provider(self):

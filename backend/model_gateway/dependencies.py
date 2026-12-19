@@ -78,6 +78,22 @@ def embedding_write_snapshot():
     return snapshot
 
 
+def effective_embedding():
+    """Summarize the verified index writer without exposing an editable profile or probing the model."""
+    try:
+        snapshot = embedding_write_snapshot()
+        if snapshot.get('disabled'):
+            return {'status': 'unconfigured', 'managed': False, 'label': None}
+        managed = snapshot.get('selection_mode') == EMBEDDING_WRITE_PURPOSE
+        # The managed writer has already passed this check in embedding_write_snapshot.
+        if managed or snapshot_is_current(snapshot, 'embedding'):
+            return {'status': 'configured', 'managed': managed, 'label': snapshot['label']}
+    except (ValueError, TypeError, KeyError, ModelConfiguration.DoesNotExist):
+        # A broken managed writer must not advertise the ordinary binding as a fallback.
+        managed = ModelBinding.objects.filter(purpose=EMBEDDING_WRITE_PURPOSE).exists()
+    return {'status': 'unavailable', 'managed': managed, 'label': None}
+
+
 def snapshot_is_current(snapshot, purpose, *, lock=False):
     from .configuration import ACTIVE_PURPOSES, current_configuration
     if not isinstance(snapshot, dict) or purpose not in ACTIVE_PURPOSES:

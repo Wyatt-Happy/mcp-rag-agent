@@ -12,7 +12,7 @@ from identity.administration import current_administrator
 from identity.installation import InstallationError
 from identity.services import ServiceAccountDenied, authorize_service_account, verify_service_account_audit_chain
 from knowledge_bases.installation_scope import installation_workspace
-from model_gateway.dependencies import configuration_snapshot, embedding_write_snapshot, snapshot_is_current
+from model_gateway.dependencies import configuration_snapshot, effective_embedding, snapshot_is_current
 from operations.authorization_gate import AuthorizationAnchorGateError, anchor_gate_enabled, require_authorization_anchor
 from operations.resource_pressure import ResourcePressureError, pressure_enabled, require_resource_capacity
 
@@ -44,14 +44,21 @@ def workspace_readiness(actor):
             pass
     add('authorization_trust', trust, '授权封存基线及刷新已配置。' if trust
         else '请部署者建立并持续刷新授权封存基线；当前不能确认正式授权门禁就绪。')
-    for purpose, label in (('chat', '对话'), ('embedding', 'Embedding')):
-        try:
-            snapshot = embedding_write_snapshot() if purpose == 'embedding' else configuration_snapshot(purpose)
-            configured = not snapshot.get('disabled') and snapshot_is_current(snapshot, purpose)
-        except (ValueError, TypeError, KeyError):
-            configured = False
-        add(purpose + '_model', configured, f'{label}绑定已配置，实际效果以文件问答验证为准。' if configured
-            else f'请在模型配置中验证并启用{label}模型。')
+    try:
+        chat = configuration_snapshot('chat')
+        configured = not chat.get('disabled') and snapshot_is_current(chat, 'chat')
+    except (ValueError, TypeError, KeyError):
+        configured = False
+    add('chat_model', configured, '对话绑定已配置，实际效果以文件问答验证为准。' if configured
+        else '请在模型配置中验证并启用对话模型。')
+    embedding = effective_embedding()
+    if embedding['status'] == 'configured':
+        message = f"向量模型 {embedding['label']}"
+    elif embedding['managed']:
+        message = '向量模型校验失败。'
+    else:
+        message = '请在模型配置中验证并启用向量模型。'
+    add('embedding_model', embedding['status'] == 'configured', message)
     for code, id_setting, revision_setting, scope, label in (
             ('classification_machine', 'MCP_RAG_INTAKE_CLASSIFY_SERVICE_ACCOUNT_ID',
              'MCP_RAG_INTAKE_CLASSIFY_SERVICE_CREDENTIAL_REVISION', 'documents.intake_classify', '归属处理'),

@@ -1,4 +1,6 @@
 """同源受管模型配置接口。"""
+from itertools import islice
+
 from django.views.decorators.cache import never_cache
 from django.views.decorators.debug import sensitive_post_parameters
 from rest_framework.decorators import api_view
@@ -7,7 +9,8 @@ from rest_framework.response import Response
 from .configuration import (ACTIVE_PURPOSES, activate_configuration, create_configuration, require_operator,
     probe_models, saved_api_key, current_configuration, initialize_chat_configuration,
     open_configuration, disable_configuration, select_chat_configuration, ModelConfigurationChanged,
-    registered_embedding_models)
+    registered_embedding_models, _is_embedding_write_profile)
+from .dependencies import EMBEDDING_WRITE_PURPOSE, effective_embedding
 from .models import ModelAvailability, ModelBinding, ModelConfiguration
 
 
@@ -26,7 +29,16 @@ def configurations(request):
         purpose = request.query_params.get('purpose', 'chat')
         if purpose not in ACTIVE_PURPOSES:
             raise ValueError('Invalid model purpose')
-        rows = ModelConfiguration.objects.filter(purpose=purpose).order_by('-pk')[:100]
+        profiles = ModelConfiguration.objects.filter(purpose=purpose).only('purpose', 'configuration').order_by('-pk')
+        if purpose == 'embedding':
+            # The writer has its own revision and verification process. It is not a switchable model.
+            # Hide its saved profile even if the deployment has removed its contract.
+            writers = ModelBinding.objects.filter(purpose=EMBEDDING_WRITE_PURPOSE, profile_id__isnull=False)
+            profiles = profiles.exclude(pk__in=writers.values('profile_id'))
+            rows = list(islice((row for row in profiles.iterator(chunk_size=100)
+                                if not _is_embedding_write_profile(row)), 100))
+        else:
+            rows = list(profiles[:100])
         result = {'purpose': purpose,
                          'current': {key: value for key, value in current_configuration(purpose).items()
                                      if key != 'secret_ref'},
@@ -38,6 +50,8 @@ def configurations(request):
                              'profile_id', 'is_open', 'revision', 'verified_at')),
                          'registered_models': registered_embedding_models() if purpose == 'embedding' else [],
                          'activation_purposes': sorted(ACTIVE_PURPOSES)}
+        if purpose == 'embedding':
+            result['effective_embedding'] = effective_embedding()
         require_operator(request.user)
         return Response(result)
     except PermissionError:

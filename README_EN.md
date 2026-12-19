@@ -118,6 +118,8 @@ docker compose exec -T web python /app/deploy/entry.py status
 4. In **管理 → 模型管理** (Administration → Models), fetch the model list, verify the selection and enable each purpose. See the [model binding table](docs/DEPLOY_128GB_EN.md#models). The local services use `http://chat:8080`, `http://embedding:8080` and `http://rerank:8080` within the container network.
 5. Open **文件 → 上传文件** (Files → Upload), choose a UTF-8 text file and confirm. Wait for Q&A readiness. Ask about a specific fact in a new chat, open the citation and compare the answer with the source. Selecting a project group limits retrieval to authorized files in that group.
 
+The embedding card shows the model used to write new indexes. Server-managed writers are read-only and skipped by presets. Existing indexes retain their own retrieval bindings.
+
 > Each installation starts empty. Supply your own models, credentials and documents. The public model allowlist starts empty. [MinerU](docs/DEPLOY_128GB_EN.md#pdf) and [web search](docs/DEPLOY_128GB_EN.md#web-search) have no preset endpoints. Parsing requires your service, token file and an explicit library scope. Search requires your SearXNG instance and administrator approval. The frontend demo calls neither service.
 
 ## 🧭 From files to citations

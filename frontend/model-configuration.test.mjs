@@ -1,5 +1,175 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
+import { stripTypeScriptTypes } from 'node:module'
+import { compileScript, parse } from '@vue/compiler-sfc'
+import { createRenderer, getCurrentInstance, shallowRef } from 'vue'
+import { settle, vnodeNodes, vnodeText } from './tests/app-fixture.mjs'
+
+const registered = { id: 'registered', label: '本地已登记', models: ['candidate'] }
+const managed = { status: 'configured', managed: true, label: '托管向量模型' }
+const editable = { id: 12, purpose: 'embedding', label: '普通模型', model: 'editable', endpoint: 'https://embedding.example.test/v1' }
+const blank = { results: [], availability: [], bindings: [] }
+
+test('embedding shows the effective model in the same compact connection form as rerank', async t => {
+  const url = new URL('./src/features/models/ModelConfigurationWorkbench.vue', import.meta.url)
+  const { descriptor } = parse(await readFile(url, 'utf8'))
+  const code = compileScript(descriptor, { id: 'model-workbench', inlineTemplate: true }).content
+    .replace(/^import (\w+) from ['"].+\.vue['"]\s*;?$/gm, 'const $1 = {}')
+    .replace(/from (['"])([^'"]+)\1/g, (_, quote, path) =>
+      "from '" + (path.startsWith('.') ? new URL(path + '.ts', url).href : import.meta.resolve(path)) + "'")
+  const component = (await import('data:text/javascript;base64,' + Buffer.from(stripTypeScriptTypes(code)).toString('base64'))).default
+  const data = { ...blank, effective_embedding: managed, registered_models: [registered], results: [editable],
+    bindings: [{ purpose: 'embedding', profile_id: editable.id, revision: 7 }] }
+  t.mock.method(globalThis, 'fetch', async url => ({ ok: true, json: async () => url.endsWith('=embedding') ? data : blank }))
+  const tree = shallowRef()
+  const renderer = createRenderer({ createComment: () => ({}), insert() {}, remove() {}, parentNode() {}, nextSibling() {} })
+  const app = renderer.createApp({ ...component, setup(props, ctx) {
+    const render = component.setup(props, ctx)
+    const instance = getCurrentInstance()
+    return () => { tree.value = render(instance.proxy, []); return null }
+  } }, { getCsrf: async () => ({}), ownerId: 1 })
+  app.mount({})
+  t.after(() => app.unmount())
+  await settle()
+  const button = predicate => vnodeNodes(tree.value).find(n => n.type === 'button' && predicate(n))
+  const card = () => button(n => n.props?.class?.includes('overview-chip') && vnodeText(n).includes('向量'))
+  assert.match(card().props.class, /is-ready/)
+  assert.match(vnodeText(card()), /向量\s*托管向量模型/)
+  const connection = () => vnodeNodes(tree.value).find(n => n.type === 'form')
+  const controls = () => vnodeNodes(connection()).filter(n => (n.type === 'button' && n.props.type === 'button') || n.type === 'input')
+    .map(n => [n.type, n.props.type, vnodeText(n)])
+  await button(n => n.props?.class?.includes('overview-chip') && vnodeText(n).includes('重排')).props.onClick()
+  await settle()
+  const rerankControls = controls()
+  assert.ok(rerankControls.some(([type, , label]) => type === 'button' && label.includes('获取并选择模型')))
+  await card().props.onClick()
+  await settle()
+  assert.deepEqual(controls(), rerankControls)
+  assert.equal(vnodeText(tree.value).split(managed.label).length, 3)
+  assert.match(vnodeText(tree.value), /Embedding 模型\s*·\s*服务连接/)
+  assert.match(vnodeText(connection()), /API 地址.*API Key.*已选模型\s*托管向量模型/s)
+  assert.doesNotMatch(vnodeText(tree.value), /普通绑定|服务端管理|向量写入|跳过向量|当前启用/)
+  assert.equal(vnodeNodes(connection()).find(n => n.type === 'details').props.open, false)
+  assert.match(vnodeText(tree.value), /普通模型/)
+  data.effective_embedding = { managed: true, status: 'unavailable', label: null }
+  await button(n => n.props?.['aria-label'] === '刷新').props.onClick()
+  await settle()
+  assert.doesNotMatch(card().props.class, /is-ready/)
+  assert.match(vnodeText(card()), /暂不可用/)
+  assert.doesNotMatch(vnodeText(tree.value), /托管向量模型/)
+  data.bindings = []
+  for (const effective of [{ managed: false, status: 'unconfigured', label: null }, managed]) {
+    data.effective_embedding = effective
+    await button(n => n.props?.['aria-label'] === '刷新').props.onClick()
+    await settle()
+    assert.deepEqual(controls(), rerankControls)
+  }
+  assert.match(vnodeText(connection()), /已选模型\s*托管向量模型/)
+  data.effective_embedding = { ...managed, label: 'Example 2 GPU BF16' }
+  await button(n => n.props?.['aria-label'] === '刷新').props.onClick()
+  await settle()
+  assert.match(vnodeText(card()), /Example 2$/)
+  assert.equal(vnodeNodes(card()).find(n => n.type === 'strong').props.title, data.effective_embedding.label)
+  assert.match(vnodeText(connection()), /Example 2 GPU BF16/)
+})
+
+test('only the effective embedding controls the card, independently of registration and editable bindings', async t => {
+  const { useModelConfigurations } = await import('./src/features/models/useModelConfigurations.ts')
+  const work = useModelConfigurations(async () => ({}))
+  let data = { ...blank, registered_models: [registered], effective_embedding: managed }
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, json: async () => data }))
+  await work.changePurpose('embedding')
+  assert.deepEqual(work.modelCard('embedding'), { label: managed.label, configured: true, managed: true })
+  assert.equal(work.form.value.model, '')
+  assert.equal(work.form.value.profile_id, null)
+  assert.equal(work.overview.value.embedding.activeProfile, null)
+  data = { ...blank, registered_models: [registered] }
+  await work.refresh()
+  assert.deepEqual(work.modelCard('embedding'), { label: '未配置', configured: false, managed: false })
+  data = { ...data, results: [editable], bindings: [{ purpose: 'embedding', profile_id: editable.id, revision: 7 }] }
+  await work.refresh()
+  assert.equal(work.modelCard('embedding').label, editable.label)
+  for (const [status, isManaged, label] of [['unavailable', true, '暂不可用'], ['unavailable', false, '暂不可用'], ['unconfigured', false, '未配置']]) {
+    data.effective_embedding = { status, managed: isManaged, label: null }
+    await work.refresh()
+    assert.deepEqual(work.modelCard('embedding'), { label, configured: false, managed: isManaged })
+    assert.equal(work.overview.value.embedding.activeProfile.id, editable.id)
+  }
+  data.effective_embedding = { ...managed, managed: false }
+  await work.refresh()
+  assert.deepEqual(work.modelCard('embedding'), { label: managed.label, configured: true, managed: false })
+})
+
+test('invalid effective metadata clears its own card, including on refresh or permission loss', async t => {
+  const { useModelConfigurations } = await import('./src/features/models/useModelConfigurations.ts')
+  const work = useModelConfigurations(async () => ({}))
+  let effective = managed
+  t.mock.method(globalThis, 'fetch', async url => url.endsWith('=embedding')
+    ? effective === undefined ? { ok: false, status: 403 } : { ok: true, json: async () => ({ ...blank, effective_embedding: effective }) }
+    : { ok: true, json: async () => blank })
+  await work.changePurpose('embedding')
+  for (const invalid of [null, { ...managed, label: '  ' }, { ...managed, label: 'x'.repeat(129) },
+    { ...managed, status: 'unavailable' }, { ...managed, managed: 'yes' }, { ...managed, status: 'ready' },
+    { ...managed, status: 'unconfigured', label: null }, { ...managed, profile_id: 1 }, { ...managed, endpoint: 'hidden' }, undefined]) {
+    effective = invalid
+    const pending = work.loadAllPurposesOverview()
+    assert.equal(work.modelCard('embedding').configured, false)
+    await pending
+    assert.equal(work.overview.value.embedding, null)
+    assert.equal(work.overviewState.value.embedding, 'error')
+    assert.equal(work.modelCard('embedding').configured, false)
+    assert.equal(work.overviewState.value.chat, 'ready')
+  }
+})
+
+test('managed embedding skips preset writes even for old presets, explicit ordinary actions keep their own revision', async t => {
+  const { useModelConfigurations } = await import('./src/features/models/useModelConfigurations.ts')
+  const work = useModelConfigurations(async () => ({}))
+  const calls = []
+  const second = { ...editable, id: 13, label: '普通备选' }
+  const data = { results: [editable, second], availability: [], effective_embedding: managed,
+    bindings: [{ purpose: 'embedding', profile_id: editable.id, revision: 7 }] }
+  const chat = { ...editable, purpose: 'chat', id: 1, label: '对话' }
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (options.method === 'POST') {
+      calls.push([url, JSON.parse(options.body)])
+      return { ok: true, json: async () => ({}) }
+    }
+    return { ok: true, json: async () => url.endsWith('=embedding') ? data
+      : url.endsWith('=chat') ? { ...blank, results: [chat] } : blank }
+  })
+  await work.changePurpose('embedding')
+  await work.loadAllPurposesOverview('embedding')
+  const preset = work.saveCurrentPreset('新搭配')
+  assert.equal(preset.bindings.embedding, null)
+  assert.equal(JSON.stringify(preset).includes(managed.label), false)
+  await work.applyPreset({ ...preset, bindings: { ...preset.bindings, embedding: { profile_id: second.id }, chat: { profile_id: chat.id } } })
+  assert.deepEqual(calls, [['/api/model-configurations/1/activate/', { expected_revision: 0 }]])
+  assert.match(work.notice.value, /跳过.*向量/)
+  await work.operate(second, 'activate')
+  assert.deepEqual(calls[1], ['/api/model-configurations/13/activate/', { expected_revision: 7 }])
+  assert.match(work.notice.value, /向量模型未变/)
+  assert.equal(work.modelCard('embedding').label, managed.label)
+})
+
+test('legacy writer endpoints are not editable even if included as ordinary embedding profiles', async t => {
+  const { useModelConfigurations } = await import('./src/features/models/useModelConfigurations.ts')
+  const work = useModelConfigurations(async () => ({}))
+  const legacy = { purpose: 'embedding_write', profile_id: 16, revision: 2 }
+  const data = { bindings: [legacy], results: [{ ...editable, id: 16 }, editable],
+    availability: [{ profile_id: 16, revision: 1, is_open: true, verified_at: null }] }
+  const requests = t.mock.method(globalThis, 'fetch', async () => ({ ok: true, json: async () => data }))
+  await work.changePurpose('embedding')
+  assert.deepEqual(work.profiles.value, [editable])
+  assert.deepEqual(work.overview.value.embedding.profiles, [editable])
+  assert.deepEqual(work.availability.value, [])
+  assert.equal(work.modelCard('embedding').configured, false)
+  work.copy(data.results[0])
+  assert.equal(work.form.value.profile_id, null)
+  await work.operate(data.results[0], 'activate')
+  assert.equal(requests.mock.callCount(), 1)
+})
 
 test('legacy writer is ignored, a broken inventory only affects its own card, and stale replies cannot repopulate it', async t => {
   const { useModelConfigurations } = await import('./src/features/models/useModelConfigurations.ts')

@@ -8,11 +8,16 @@ type Profile = ModelProfile
 type Binding = { purpose: string; profile_id: number | null; revision: number }
 type Availability = { profile_id: number; is_open: boolean; revision: number; verified_at: string | null }
 type RegisteredModel = { id: string; label: string; models: string[] }
-type Inventory = { results: Profile[]; bindings: Binding[]; availability: Availability[]; registered_models?: RegisteredModel[]; activation_purposes?: Purpose[] }
+type EffectiveEmbedding =
+  | { status: 'configured'; managed: boolean; label: string }
+  | { status: 'unconfigured'; managed: false; label: null }
+  | { status: 'unavailable'; managed: boolean; label: null }
+type Inventory = { results: Profile[]; bindings: Binding[]; availability: Availability[]; registered_models?: RegisteredModel[]; activation_purposes?: Purpose[]; effective_embedding?: EffectiveEmbedding }
 type ReadState = 'loading' | 'ready' | 'error'
 export type PurposeSnapshot = {
   purpose: Purpose
   activeProfile: Profile | null
+  effectiveEmbedding?: EffectiveEmbedding
   bindingRevision: number
   openCount: number
   openProfileIds: number[]
@@ -38,9 +43,15 @@ function integer(value: unknown, minimum = 0): value is number {
 function text(value: unknown, limit: number): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= limit && !/[\u0000-\u001f]/u.test(value)
 }
+function effectiveEmbedding(value: unknown): value is EffectiveEmbedding {
+  if (!record(value) || typeof value.managed !== 'boolean' || Object.keys(value).length !== 3) return false
+  if (value.status === 'configured') return text(value.label, 128) && value.label.trim().length > 0
+  return value.label === null && (value.status === 'unavailable' || (value.status === 'unconfigured' && !value.managed))
+}
 function inventory(value: unknown, requested: Purpose): value is Inventory {
   if (!record(value) || !Array.isArray(value.results) || value.results.length > 100
     || (value.purpose !== undefined && value.purpose !== requested)
+    || ('effective_embedding' in value && (requested !== 'embedding' || !effectiveEmbedding(value.effective_embedding)))
     || !Array.isArray(value.bindings) || value.bindings.length > purposes.length + 1
     || !Array.isArray(value.availability) || value.availability.length > 100) return false
   const enabled = value.activation_purposes ?? purposes
@@ -67,6 +78,17 @@ function inventory(value: unknown, requested: Purpose): value is Inventory {
     && value.availability.every(row => record(row) && integer(row.profile_id, 1)
       && typeof row.is_open === 'boolean' && integer(row.revision)
       && (row.verified_at === null || text(row.verified_at, 64)))
+}
+
+function editableInventory(data: Inventory): Inventory {
+  const writer = data.bindings.find(row => row.purpose === 'embedding_write')
+  if (!writer) return data
+  return {
+    ...data,
+    bindings: data.bindings.filter(row => row.purpose !== 'embedding_write'),
+    results: data.results.filter(profile => profile.id !== writer.profile_id),
+    availability: data.availability.filter(row => row.profile_id !== writer.profile_id),
+  }
 }
 
 export function useModelConfigurations(getCsrf: () => Promise<Record<string, string>>, callbacks: Callbacks = {}) {
@@ -100,6 +122,28 @@ export function useModelConfigurations(getCsrf: () => Promise<Record<string, str
   let epoch = 0
   let controller: AbortController | null = null
   let currentOwnerId: number | null = null
+
+  // The active profile is the editable binding. Only the server can identify the actual index writer.
+  function modelCard(p: Purpose) {
+    const state = overviewState.value[p]
+    if (state !== 'ready') return { label: state === 'error' ? '读取失败，点击重试' : '读取中…', configured: false, managed: false }
+    const snapshot = overview.value[p]
+    const effective = snapshot?.effectiveEmbedding
+    if (effective) return {
+      label: effective.label ?? (effective.status === 'unavailable' ? '暂不可用' : '未配置'),
+      configured: effective.status === 'configured',
+      managed: effective.managed,
+    }
+    return { label: snapshot?.activeProfile?.label ?? '未配置', configured: !!snapshot?.activeProfile, managed: false }
+  }
+  function skipPresetBinding(p: Purpose) {
+    const effective = overview.value[p]?.effectiveEmbedding
+    return effective?.managed || effective?.status === 'unavailable'
+  }
+  function ordinaryBindingNotice(p: Purpose) {
+    if (!skipPresetBinding(p)) return ''
+    return overview.value[p]?.effectiveEmbedding?.managed ? '已保存，当前向量模型未变。' : '已保存，向量模型暂不可用。'
+  }
 
   function presetKey(ownerId: number) {
     return `mcp-rag:model-presets:v1:${ownerId}`
@@ -141,7 +185,7 @@ export function useModelConfigurations(getCsrf: () => Promise<Record<string, str
     const nextBindings = {} as ModelPreset['bindings']
     for (const p of purposes as Purpose[]) {
       const snap = overview.value[p]
-      const active = snap?.activeProfile ?? null
+      const active = skipPresetBinding(p) ? null : snap?.activeProfile
       nextBindings[p] = active ? {
         profile_id: active.id, label: active.label, model: active.model, endpoint: active.endpoint,
       } : null
@@ -174,11 +218,12 @@ export function useModelConfigurations(getCsrf: () => Promise<Record<string, str
     const binding = data.bindings.find(item => item.purpose === p)
     const activeProfile = data.results.find(item => item.id === binding?.profile_id) ?? null
     const openProfileIds = p === 'chat' ? data.availability.filter(item => item.is_open).map(item => item.profile_id) : []
-    overview.value[p] = { purpose: p, activeProfile, bindingRevision: binding?.revision ?? 0,
+    overview.value[p] = { purpose: p, activeProfile, effectiveEmbedding: data.effective_embedding, bindingRevision: binding?.revision ?? 0,
       openCount: openProfileIds.length, openProfileIds, profiles: data.results, availability: data.availability }
     overviewState.value[p] = 'ready'
   }
-  function failSnapshot(p: Purpose) {
+  function finishSnapshot(p: Purpose, request: number) {
+    if (request !== cardEpoch[p] || overviewState.value[p] === 'ready') return
     overview.value[p] = null
     overviewState.value[p] = 'error'
   }
@@ -192,9 +237,9 @@ export function useModelConfigurations(getCsrf: () => Promise<Record<string, str
         if (res.status === 401) { callbacks.identityExpired?.(); return }
         if (!res.ok) return
         const data: unknown = await res.json()
-        if (req === cardEpoch[p] && inventory(data, p)) setSnapshot(p, data)
+        if (req === cardEpoch[p] && inventory(data, p)) setSnapshot(p, editableInventory(data))
       } catch { /* the failed card can be retried without leaving the page */ }
-      finally { if (req === cardEpoch[p] && overviewState.value[p] !== 'ready') failSnapshot(p) }
+      finally { finishSnapshot(p, req) }
     }))
   }
 
@@ -227,8 +272,12 @@ export function useModelConfigurations(getCsrf: () => Promise<Record<string, str
   }
   function isRegistered(model: string) { return registeredOption(model) !== undefined }
   function modelLabel(model: string) { return registeredOption(model)?.label ?? model }
+  function editableTarget(id: number | null) {
+    if (purpose.value !== 'embedding') return true
+    return overviewState.value.embedding === 'ready' && (id === null || overview.value.embedding?.profiles.some(p => p.id === id))
+  }
   function copy(profile: Profile) {
-    if (busy.value || profile.purpose !== purpose.value) return
+    if (busy.value || profile.purpose !== purpose.value || !editableTarget(profile.id)) return
     models.value = []; notice.value = ''; error.value = ''
     form.value = { endpoint: profile.endpoint, model: registeredOption(profile.model)?.id ?? profile.model,
       api_key: '', profile_id: profile.id }
@@ -247,24 +296,28 @@ export function useModelConfigurations(getCsrf: () => Promise<Record<string, str
       if (request !== epoch) return
       if (response.status === 401) { callbacks.identityExpired?.(); throw new Error('登录已失效，请重新登录。') }
       if (!response.ok) throw new Error('无法加载模型配置，请确认管理权限后重试。')
-      const data: unknown = await response.json()
+      const raw: unknown = await response.json()
       if (request !== epoch) return
-      if (!inventory(data, requestedPurpose)) throw new Error('无法识别模型配置，请重新读取。')
+      if (!inventory(raw, requestedPurpose)) throw new Error('无法识别模型配置，请重新读取。')
+      const data = editableInventory(raw)
       if (cardEpoch[requestedPurpose] === cardRequest) setSnapshot(requestedPurpose, data)
-      profiles.value = data.results; bindings.value = data.bindings.filter(item => item.purpose !== 'embedding_write'); availability.value = data.availability
+      profiles.value = data.results; bindings.value = data.bindings; availability.value = data.availability
       registeredModels.value = data.registered_models ?? []
-      if (form.value.profile_id === null) {
+      if (requestedPurpose === 'embedding' && form.value.profile_id !== null && !data.results.some(p => p.id === form.value.profile_id)) {
+        form.value = { endpoint: '', api_key: '', model: '', profile_id: null }
+        models.value = []
+      }
+      if (form.value.profile_id === null && !skipPresetBinding(requestedPurpose)) {
         const activeId = data.bindings.find(item => item.purpose === requestedPurpose)?.profile_id
         const active = data.results.find(item => item.id === activeId)
         if (active) form.value = { endpoint: active.endpoint, model: registeredOption(active.model)?.id ?? active.model,
           api_key: '', profile_id: active.id }
       }
-      if (!form.value.model && requestedPurpose === 'embedding') form.value.model = registeredModels.value[0]?.id ?? ''
     } catch (failure) {
       if (request === epoch && !pending.signal.aborted) error.value = failure instanceof Error ? failure.message : '加载失败，请重试。'
     } finally {
       if (request === epoch) { busy.value = false; controller = null }
-      if (cardEpoch[requestedPurpose] === cardRequest && overviewState.value[requestedPurpose] !== 'ready') failSnapshot(requestedPurpose)
+      finishSnapshot(requestedPurpose, cardRequest)
     }
   }
   async function post(url: string, payload: unknown, request: number): Promise<unknown> {
@@ -287,7 +340,7 @@ export function useModelConfigurations(getCsrf: () => Promise<Record<string, str
     models.value = []; form.value.model = registered?.id ?? ''; notice.value = ''
   }
   async function testConnection() {
-    if (busy.value) return
+    if (busy.value || !editableTarget(form.value.profile_id)) return
     const request = epoch
     const { endpoint, api_key, profile_id, model } = form.value
     const requestedPurpose = purpose.value
@@ -318,7 +371,7 @@ export function useModelConfigurations(getCsrf: () => Promise<Record<string, str
   function isOpen(id: number) { return availability.value.some(item => item.profile_id === id && item.is_open) }
   function isCurrent(id: number) { return bindings.value.some(item => item.purpose === purpose.value && item.profile_id === id) }
   async function save(mode: 'replace' | 'open' = 'replace') {
-    if (busy.value || !models.value.includes(form.value.model) || mode === 'open' && purpose.value !== 'chat') return
+    if (busy.value || !editableTarget(form.value.profile_id) || !models.value.includes(form.value.model) || mode === 'open' && purpose.value !== 'chat') return
     const request = epoch
     const requestedPurpose = purpose.value
     const expectedRevision = bindingRevision()
@@ -331,7 +384,7 @@ export function useModelConfigurations(getCsrf: () => Promise<Record<string, str
       }, request)
       if (request !== epoch) return
       form.value.api_key = ''; form.value.profile_id = profile.id
-      notice.value = requestedPurpose === 'embedding' ? '已启用。相关旧索引等待重建，已发布文件和共享关系保留。'
+      notice.value = requestedPurpose === 'embedding' ? ordinaryBindingNotice(requestedPurpose) || '已启用。相关旧索引等待重建，已发布文件和共享关系保留。'
         : requestedPurpose === 'graph' ? '已启用。文件发布后即抽取知识图谱，文件内容会发送到该模型。'
         : requestedPurpose === 'rerank' ? '已启用。之后的检索会先经过该模型重新排序。'
         : requestedPurpose === 'classification' ? '已启用。之后上传的文件由该模型做内容初筛。'
@@ -343,7 +396,7 @@ export function useModelConfigurations(getCsrf: () => Promise<Record<string, str
     } finally { if (request === epoch) { busy.value = false; form.value.api_key = '' } }
   }
   async function operate(profile: Profile, action: 'open' | 'activate' | 'disable') {
-    if (busy.value || profile.purpose !== purpose.value || action === 'open' && purpose.value !== 'chat') return
+    if (busy.value || profile.purpose !== purpose.value || !editableTarget(profile.id) || action === 'open' && purpose.value !== 'chat') return
     const request = epoch
     const expected = action === 'open' || action === 'disable' && purpose.value === 'chat'
       ? availabilityRevision(profile.id) : bindingRevision()
@@ -351,16 +404,16 @@ export function useModelConfigurations(getCsrf: () => Promise<Record<string, str
     try {
       await post(`/api/model-configurations/${profile.id}/${action}/`, { expected_revision: expected }, request)
       if (request !== epoch) return
-      notice.value = action === 'open' ? '模型已验证并开放。' : action === 'disable'
+      notice.value = ordinaryBindingNotice(purpose.value) || (action === 'open' ? '模型已验证并开放。' : action === 'disable'
         ? '模型已停用，依赖它的在途任务已中断。' : purpose.value === 'embedding'
-          ? '已切换语义模型，相关索引等待重建。' : '默认模型已切换。'
-      callbacks.changed?.(); await refresh(); void loadAllPurposesOverview()
+          ? '已切换语义模型，相关索引等待重建。' : '默认模型已切换。')
+      callbacks.changed?.(); await refresh(); void loadAllPurposesOverview(purpose.value)
     } catch (failure) {
       if (request === epoch) error.value = failure instanceof Error ? failure.message : '操作失败，请刷新确认。'
     } finally { if (request === epoch) { busy.value = false; controller = null } }
   }
   async function applyBatchSelection(selectedModels: string[], defaultModel: string | null): Promise<BatchProgress | null> {
-    if (busy.value || !selectedModels.length) return null
+    if (busy.value || !editableTarget(form.value.profile_id) || !selectedModels.length) return null
     const unique = [...new Set(selectedModels.filter(m => models.value.includes(m)))]
     if (!unique.length) return null
     const request = epoch
@@ -381,7 +434,7 @@ export function useModelConfigurations(getCsrf: () => Promise<Record<string, str
         progress.current = modelName
         batchProgress.value = { ...progress, succeeded: [...progress.succeeded], failed: [...progress.failed] }
         try {
-          const existing = profiles.value.find(p => p.purpose === requestedPurpose && p.endpoint === endpoint && p.model === modelName)
+          const existing = profiles.value.find(p => p.purpose === requestedPurpose && p.endpoint === endpoint && p.model === modelName && editableTarget(p.id))
           let targetId: number
           if (existing) {
             targetId = existing.id
@@ -428,14 +481,14 @@ export function useModelConfigurations(getCsrf: () => Promise<Record<string, str
       if (progress.failed.length === 0) {
         notice.value = requestedPurpose === 'chat'
           ? `已验证并开放 ${progress.succeeded.length} 个模型，默认模型：${targetDefault}。`
-          : `已验证并启用 ${targetDefault}。`
+          : ordinaryBindingNotice(requestedPurpose) || `已验证并启用 ${targetDefault}。`
       } else {
         notice.value = progress.succeeded.length ? `已完成 ${progress.succeeded.length} 个模型，另有 ${progress.failed.length} 个未通过验证。` : ''
         error.value = `${progress.failed.length} 个模型未能通过验证：${progress.failed.map(f => f.model).join('、')}`
       }
       callbacks.changed?.()
       await refresh()
-      void loadAllPurposesOverview()
+      void loadAllPurposesOverview(purpose.value)
       return { ...progress }
     } finally {
       if (request === epoch) { busy.value = false; controller = null; form.value.api_key = '' }
@@ -451,10 +504,11 @@ export function useModelConfigurations(getCsrf: () => Promise<Record<string, str
       await loadAllPurposesOverview()
       if (request !== epoch) return
       if (!overviewComplete.value) { error.value = '部分配置未能读取，重试成功后再切换。'; return }
+      const skippedEmbedding = !!preset.bindings.embedding && skipPresetBinding('embedding')
       for (const p of purposes as Purpose[]) {
         if (request !== epoch) return
         const target = preset.bindings[p]
-        if (!target) continue
+        if (!target || skipPresetBinding(p)) continue
         const snap = overview.value[p]
         if (!snap || !snap.profiles.some(profile => profile.id === target.profile_id)) { failed.push(p); continue }
         if (snap?.activeProfile?.id === target.profile_id) continue
@@ -485,12 +539,14 @@ export function useModelConfigurations(getCsrf: () => Promise<Record<string, str
       if (request !== epoch) return
       if (failed.length) {
         error.value = `搭配「${preset.name}」部分生效，以下用途未切换：${failed.join('、')}`
+      } else if (skippedEmbedding) {
+        notice.value = `已跳过向量绑定，其他用途变更 ${switched} 项。`
       } else {
         notice.value = switched > 0 ? `已切换至搭配方案「${preset.name}」（变更 ${switched} 项）。` : `当前已处于搭配方案「${preset.name}」。`
       }
       callbacks.changed?.()
       await refresh()
-      await loadAllPurposesOverview()
+      await loadAllPurposesOverview(purpose.value)
     } finally {
       if (request === epoch) { busy.value = false; controller = null }
     }
@@ -498,6 +554,6 @@ export function useModelConfigurations(getCsrf: () => Promise<Record<string, str
   return { purpose, profiles, bindings, availability, models, modelOptions, busy, error, notice, form,
     overview, overviewState, overviewComplete, enabledPurposes, presets, batchProgress,
     refresh, save, testConnection, copy, clear, changePurpose, credentialsChanged, operate,
-    isOpen, isCurrent, isRegistered, modelLabel,
+    isOpen, isCurrent, isRegistered, modelLabel, modelCard, skipPresetBinding,
     loadPresets, saveCurrentPreset, renamePreset, deletePreset, loadAllPurposesOverview, applyBatchSelection, applyPreset }
 }
