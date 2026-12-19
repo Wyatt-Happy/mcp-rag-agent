@@ -1,0 +1,21 @@
+# Use only for new instances without an existing graph schema.
+x-no-graph: &no-graph
+  MCP_RAG_KNOWLEDGE_GRAPH_ENABLED: "0"
+
+services:
+  migrate:
+    environment: *no-graph
+  bootstrap:
+    environment: *no-graph
+  web:
+    environment: *no-graph
+  worker:
+    environment: *no-graph
+  scheduler:
+    environment: *no-graph
+  collector:
+    environment: *no-graph
+  graph:
+    environment: *no-graph
+    profiles: [graph-disabled]
+    scale: 0

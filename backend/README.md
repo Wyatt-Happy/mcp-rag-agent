@@ -1,0 +1,45 @@
+# MCP RAG Agent · Backend
+
+[中文首页](../README.md) · [English](../README_EN.md) · [单机全栈指南](../docs/DEPLOY_128GB.md) · [Single-host guide](../docs/DEPLOY_128GB_EN.md)
+
+## 自托管与框架集成
+
+使用 [Docker Compose](../compose.yaml) 安装完整工作台。首位管理员由部署者创建，模型服务在「管理 → 模型管理」配置。密钥、会话、对象和索引属于该安装实例。
+
+| 入口 | 用途 |
+| --- | --- |
+| [config](config/) | Django 设置、路由、ASGI 和 Celery |
+| [identity](identity/) · [knowledge_bases](knowledge_bases/) | 用户会话、权限和资料范围 |
+| [documents](documents/) · [ingestion](ingestion/) | 上传、解析、版本和索引发布 |
+| [retrieval](retrieval/) · [knowledge_graph](knowledge_graph/) | 授权范围内的混合召回、重排与图谱 |
+| [conversation](conversation/) · [agents](agents/) | 对话、流式事件、任务调度和证据引用 |
+| [model_gateway](model_gateway/) | 模型目录、用途绑定与推理请求 |
+| [workspace_sdk](workspace_sdk/) | 在受信任的工作台进程内获取当前会话的授权上下文 |
+| [agent_runtime](agent_runtime/) | 智能体执行、知识适配、模型接入和工具调度 |
+| [operations](operations/) | 首装、授权校验、资源采集和维护 |
+
+## 本地开发
+
+以下命令在仓库根目录执行，适合开发 Django 接口、登录和前端联调。该模式使用独立 SQLite、内存消息代理和本机目录。实际文件入库、后台作业、Milvus 以及模型接入请按[全栈指南](../docs/DEPLOY_128GB.md)配置。
+
+```bash
+python3.13 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements-agent-local.txt -r requirements-tokenizer.txt
+export MCP_RAG_MODE=local
+cd backend
+python manage.py migrate
+python manage.py runserver 127.0.0.1:8000
+```
+
+在另一个终端启动[前端开发服务器](../frontend/README.md)。本地实例默认使用 `backend/.runtime/`，可在第一次启动前指定 `MCP_RAG_LOCAL_DIR`。保留同一套数据库和 `instance.key`，不要把该目录提交到 Git。
+
+## 自己接入模型和工具
+
+若只需要 Python 智能体运行时，可从仓库根目录运行 `python -m pip install ./backend`。导入名为 `agent_runtime`，使用 FastAPI 适配器时改用 `python -m pip install './backend[service]'`。该包只包含工作台使用的 28 个[运行时模块](agent-runtime.lock.json)，不打包网页、Django 业务应用或部署配置。完整工作台仍按上面的 Compose 方式部署。
+
+- 完整工作台通过管理员页面配置服务。公网模型只允许部署者在 `MCP_RAG_MODEL_ALLOWED_PUBLIC_ORIGINS` 中明确列出的 HTTPS 来源。Compose 将 `MRA_ALLOWED_HTTPS_ORIGINS` 映射到该设置。
+- 独立使用[智能体模型网关](agent_runtime/gateway.py)的环境加载器时，由宿主进程提供 `MCP_RAG_AI_BASE_URL`、`MCP_RAG_AI_MODEL` 和可选的 `MCP_RAG_AI_API_KEY`。这些变量仅用于该加载器。
+- 集成[知识 SDK](workspace_sdk/knowledge.py)时，从服务端已验证的运行上下文派生身份和范围。避免直接采用客户端提供的用户或资料库标识。
+- [MCP stdio 适配器](agent_runtime/mcp.py)接受由宿主预先注册的可信本地程序和只读工具。宿主固定命令、允许的工具名及结果范围，用户输入只作为经校验的工具参数。
+- 若将智能体嵌入独立 ASGI 服务，可按需安装 [requirements-service.txt](../requirements-service.txt)。对外提供服务前应由宿主处理认证、授权和凭据管理。

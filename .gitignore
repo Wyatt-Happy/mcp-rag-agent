@@ -1,0 +1,57 @@
+# Dependencies & build outputs
+frontend/node_modules/
+frontend/dist/
+node_modules/
+dist/
+
+# Python / Backend
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+/pytest-cache-files-*/
+
+# Environment & secrets
+.env
+.env.*
+*.env
+!.env.example
+!*.env.example
+*.pem
+*.crt
+*.cer
+*.key
+*.p12
+*.pfx
+compose.override.y*ml
+*.private.y*ml
+*.local.y*ml
+secrets/
+*.token
+
+# Local runtime state & logs
+local_data/
+.runtime/
+.ruff_cache/
+/models/
+*.sqlite3-*
+*.db
+*.ckpt
+*.onnx
+*.pt
+*.sqlite3
+*.log
+*.zip
+*.tar
+*.tar.gz
+*.whl
+*.gguf
+*.safetensors
+
+# Local tooling
+.idea/
+.vscode/
+.DS_Store
+*.egg-info/
+build/
+/tmp*/

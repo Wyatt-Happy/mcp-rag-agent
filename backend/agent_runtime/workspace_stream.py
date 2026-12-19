@@ -1,0 +1,250 @@
+"""Drive workspace model streams without coupling the model loop to a web framework."""
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
+from dataclasses import dataclass, field
+from time import monotonic
+from typing import Protocol
+
+
+class Reasoning(Protocol):
+    flush_at: float | None
+
+    def append(self, text: str, now: float) -> bool: ...
+    def flush(self) -> Iterable[object]: ...
+    def finish(self) -> Iterable[object]: ...
+
+
+class ModelEvent(Protocol):
+    @property
+    def kind(self) -> str: ...
+
+    @property
+    def text(self) -> str: ...
+
+
+class InvalidReply(RuntimeError):
+    """The buffered model reply violates the host's format or size contract."""
+
+
+def continuation_prompt(prompt: str, delivered: Sequence[str], cited: Sequence[int], limit: int) -> str:
+    if not delivered:
+        return prompt
+    return (prompt + '\n以下是本轮已送达正文的末段，仅作为接续数据。请从片段末尾'
+            '直接续写，只输出新增部分，保留与前文相同的格式，引用请沿用原资料编号。\n'
+            + json.dumps({'已送达正文': ''.join(delivered)[-limit:],
+                          '显示编号至原资料编号': [index + 1 for index in cited]}, ensure_ascii=False))
+
+
+@dataclass
+class ModelStream:
+    """Single-use stream. The host retains its own authorization and persistence callbacks."""
+
+    start: Callable[[], Iterable[object]]
+    authorize: Callable[[], None]
+    wait: Callable[[float], object]
+    clock: Callable[[], float] = monotonic
+    budget: Callable[[bool], object] | None = None
+    check_connection: Callable[[], None] | None = None
+    started: Callable[[], None] | None = None
+    _parts: Iterator[object] | None = field(init=False, default=None)
+    _attempts: int = field(init=False, default=0)
+    _delay: float = field(init=False, default=1)
+
+    def close(self) -> None:
+        parts, self._parts = self._parts, None
+        if parts is not None and hasattr(parts, 'close'):
+            parts.close()
+
+    def _retry(self) -> Iterator[None]:
+        until = self.clock() + self._delay
+        while self.clock() < until:
+            self.authorize()
+            yield None
+            self.wait(min(.5, max(0, until - self.clock())))
+        self.authorize()
+        self._delay = min(15, self._delay * 2)
+
+    def _reserve(self) -> Iterator[object]:
+        if self.budget is not None:
+            yield self.budget(bool(self._attempts))
+            # The consumer can pause at the budget event while access changes.
+            self.authorize()
+        self._attempts += 1
+
+    def _read(self, timeout: float) -> object:
+        if self._parts is None:
+            self._parts = iter(self.start())
+            if self.started is not None:
+                self.started()
+        if hasattr(self._parts, 'poll'):
+            return self._parts.poll(timeout=timeout)
+        return next(self._parts)
+
+    def collect_reply(self, limit: int, *, control_interval: float | None = None) -> Generator[object, None, str]:
+        """Control plans count characters. Comparisons check each fragment and count UTF-8 bytes."""
+        reply: list[str] = []
+        size = 0
+        self.authorize()
+        check_after = self.clock() + (control_interval or 0)
+        heartbeat = self.clock() + 1
+        try:
+            while True:
+                if self.check_connection:
+                    self.check_connection()
+                if control_interval is None or self.clock() >= check_after:
+                    self.authorize()
+                    check_after = self.clock() + (control_interval or 0)
+                if self._parts is None:
+                    yield from self._reserve()
+                deadline = heartbeat if control_interval is None else min(check_after, heartbeat)
+                try:
+                    part = self._read(max(.001, deadline - self.clock()))
+                except StopIteration:
+                    break
+                except RuntimeError as error:
+                    if getattr(error, 'retryable', False) is not True:
+                        raise
+                    self.close()
+                    reply.clear()
+                    size = 0
+                    yield from self._retry()
+                    check_after = self.clock() + (control_interval or 0)
+                    continue
+                if control_interval is None:
+                    self.authorize()
+                if part is None or self.clock() >= heartbeat:
+                    heartbeat = self.clock() + 1
+                    yield None
+                if part is None:
+                    continue
+                if not isinstance(part, str):
+                    raise InvalidReply('invalid_model_response')
+                size += len(part) if control_interval is not None else len(part.encode('utf-8'))
+                if size > limit:
+                    raise InvalidReply('invalid_model_response')
+                reply.append(part)
+        finally:
+            self.close()
+        self.authorize()
+        return ''.join(reply)
+
+    def stream_answer(
+        self, *, delivered: list[str], feed: Callable[[str], str], reset: Callable[[], None],
+        publish: Callable[[str], object], reasoning: Reasoning, emit_reasoning: Callable[[object], object],
+        event_type: type[ModelEvent], response_limit: int | None, private: bool, calculation: bool,
+        suppress_reasoning: bool, eof: bool, batch_seconds: float, batch_parts: int, batch_chars: int,
+    ) -> Generator[object, None, str]:
+        """Yield authorized batches. Return private output or the last batch for host-side finalization."""
+        buffer: list[str] = []
+        size = chars = 0
+        sent = bool(delivered)
+        flush_after = 0.
+        heartbeat = check_after = self.clock() + 1
+        attempt_start = len(delivered)
+
+        def send_reasoning(payloads: Iterable[object]) -> Iterator[object]:
+            nonlocal heartbeat
+            for payload in payloads:
+                self.authorize()
+                heartbeat = self.clock() + 1
+                yield emit_reasoning(payload)
+
+        try:
+            while not eof:
+                if calculation:
+                    self.authorize()
+                elif self.check_connection:
+                    self.check_connection()
+                deadline = heartbeat
+                if not calculation:
+                    deadline = min(deadline, check_after)
+                    if buffer and not private:
+                        deadline = min(deadline, flush_after)
+                    if reasoning.flush_at is not None:
+                        deadline = min(deadline, reasoning.flush_at)
+                timeout = min(1, max(.001, deadline - self.clock()))
+                if self._parts is None:
+                    yield from self._reserve()
+                    attempt_start = len(delivered)
+                try:
+                    part = self._read(timeout)
+                except StopIteration:
+                    break
+                except RuntimeError as error:
+                    if getattr(error, 'retryable', False) is not True:
+                        raise
+                    self.authorize()
+                    self.close()
+                    yield from send_reasoning(reasoning.flush())
+                    if buffer and not private:
+                        self.authorize()
+                        yield publish(''.join(buffer))
+                        sent = True
+                    if getattr(error, 'requires_progress', False) and not any(
+                        piece.strip() for piece in delivered[attempt_start:]
+                    ):
+                        raise
+                    buffer.clear()
+                    size = chars = 0
+                    reset()
+                    yield from self._retry()
+                    continue
+                now = self.clock()
+                if isinstance(part, event_type) and not calculation:
+                    if part.kind == 'reasoning':
+                        if not suppress_reasoning:
+                            ready = reasoning.append(part.text, now)
+                            if ready or reasoning.flush_at is not None and now >= reasoning.flush_at:
+                                yield from send_reasoning(reasoning.flush())
+                        if now >= check_after:
+                            self.authorize()
+                            check_after = self.clock() + 1
+                        if now >= heartbeat:
+                            heartbeat = self.clock() + 1
+                            yield None
+                        continue
+                    if part.kind != 'content':
+                        raise RuntimeError('invalid_model_response')
+                    part = part.text
+                    if part:
+                        yield from send_reasoning(reasoning.finish())
+                if reasoning.flush_at is not None and now >= reasoning.flush_at:
+                    yield from send_reasoning(reasoning.flush())
+                if calculation:
+                    self.authorize()
+                if part is not None:
+                    if not isinstance(part, str):
+                        raise RuntimeError('invalid_model_response')
+                    size += len(part.encode('utf-8'))
+                    if response_limit is not None and size > response_limit:
+                        raise RuntimeError('invalid_model_response')
+                    text = part if private else feed(part)
+                    if text:
+                        if not buffer:
+                            flush_after = self.clock() + batch_seconds
+                        buffer.append(text)
+                        chars += len(text)
+                now = self.clock()
+                ready = not private and bool(buffer) and (not sent or now >= flush_after
+                    or len(buffer) >= batch_parts or chars >= batch_chars)
+                if not calculation and (ready or part is None or now >= check_after):
+                    self.authorize()
+                    check_after = self.clock() + 1
+                if ready:
+                    batch = ''.join(buffer)
+                    buffer.clear()
+                    chars = 0
+                    sent = sent or bool(batch.strip())
+                    heartbeat = self.clock() + 1
+                    yield publish(batch)
+                elif part is None or now >= heartbeat:
+                    heartbeat = self.clock() + 1
+                    yield None
+            self.authorize()
+            yield from send_reasoning(reasoning.finish())
+            self.authorize()
+            return ''.join(buffer)
+        finally:
+            self.close()

@@ -1,0 +1,196 @@
+<div align="center">
+
+<a href="https://github.com/Wyatt-Happy/mcp-rag-agent">
+  <img src="./docs/assets/brand-banner.svg" alt="MCP RAG Agent Banner" width="100%" />
+</a>
+
+<br />
+
+<h3>Personal Agentic Knowledge Workspace · Apple Liquid Glass UI · 3D Knowledge Sphere · MCP & Hybrid RAG</h3>
+
+<p>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-0071e3?style=for-the-badge" alt="License" /></a>
+  <img src="https://img.shields.io/badge/Vue-3.5-42b883?style=for-the-badge&logo=vuedotjs&logoColor=white" alt="Vue 3.5" />
+  <img src="https://img.shields.io/badge/TypeScript-7.0-3178c6?style=for-the-badge&logo=typescript&logoColor=white" alt="TypeScript" />
+  <img src="https://img.shields.io/badge/Vite-8.3-646cff?style=for-the-badge&logo=vite&logoColor=white" alt="Vite" />
+  <img src="https://img.shields.io/badge/MCP-Protocol-0f172a?style=for-the-badge" alt="MCP Protocol" />
+  <img src="https://img.shields.io/badge/Hybrid_RAG-RRF_+_BGE-38bdf8?style=for-the-badge" alt="Hybrid RAG" />
+  <img src="https://img.shields.io/badge/Live_Demo-No_Backend-16a34a?style=for-the-badge" alt="Zero-Backend Demo" />
+  <img src="https://img.shields.io/badge/Django-5.2-0c4b33?style=for-the-badge&logo=django" alt="Django" />
+</p>
+
+<p>
+  <a href="#preview">Screenshots</a> · <a href="#start">Try the demo</a> · <a href="#install">Self-host</a> · <a href="./docs/DEPLOY_128GB_EN.md">128 GB guide</a> · <a href="#dgx">DGX measurements</a>
+</p>
+
+<p>
+  <a href="./README.md">简体中文</a> | <b>English</b>
+</p>
+
+</div>
+
+**MCP RAG Agent** brings document search, streamed answers and an interactive knowledge graph into one workspace. Start with a browser demo or run the full stack on one machine. You create the administrator, choose the models and control which files each user can search.
+
+<a id="preview"></a>
+
+## 📸 Live Screenshots
+
+These 1440 × 900 screenshots show the browser demo with synthetic content.
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="./docs/assets/preview-login-aurora.png" alt="Aurora Login Screen with Star-Orbit Emblem" width="100%" />
+      <br />
+      <sub><b>Aurora Sign-In</b> · Original Star-Orbit Crystal Core emblem with glacier-blue glass card & meteor trace transition</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="./docs/assets/preview-workspace-light.png" alt="Apple Glacier Liquid Glass Workspace with Citation Preview" width="100%" />
+      <br />
+      <sub><b>Liquid Glass Chat Workspace</b> · Multi-step agent timeline, Markdown tables & click-to-preview PDF citations</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="./docs/assets/preview-knowledge-sphere.png" alt="Dark Mode 3D Knowledge Sphere" width="100%" />
+      <br />
+      <sub><b>3D Knowledge Sphere</b> · Fibonacci sphere topology, quaternion inertial orbit, glass rings & fiber arcs</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="./docs/assets/preview-palette-files.png" alt="12 Live Theme Palettes and File Workspace" width="100%" />
+      <br />
+      <sub><b>12 Live Palettes & Files</b> · 6 dual-mode themes (Light & Dark) synchronized across frosted cards & 3D graph</sub>
+    </td>
+  </tr>
+</table>
+
+<a id="start"></a>
+
+## 🚀 Try the interface
+
+Install Git and Node.js 24. The demo serves a local workspace on the loopback interface.
+
+```bash
+git clone --single-branch --branch main https://github.com/Wyatt-Happy/mcp-rag-agent.git
+cd mcp-rag-agent/frontend
+npm ci --ignore-scripts
+npm run demo -- --host 127.0.0.1 --port 5173 --strictPort
+```
+
+- Open the [workspace demo](http://127.0.0.1:5173/). Open a recent conversation and click a citation to inspect a simulated source page. Ask a new question to see the streamed reply and activity timeline.
+- Open the [sign-in demo](http://127.0.0.1:5173/?demo=login) and use invented credentials for the Star-Orbit Crystal Core transition. Keep real passwords out of the demo.
+- Open the knowledge graph to rotate, search and filter the 3D sphere. Pick one of six palettes and switch between light and dark for 12 themes. Press `Ctrl/Cmd + P` for quick navigation.
+
+The [demo module](frontend/src/demo/) handles simulated requests in the page. Reloading resets the session. Production and regular development builds ignore demo URL parameters.
+
+<a id="install"></a>
+
+## 🛠️ Host your own workspace
+
+The **[128 GB single-machine guide](docs/DEPLOY_128GB_EN.md)** covers Docker installation, local inference, first sign-in, document Q&A, sizing and troubleshooting. The example uses one Linux host without a public domain.
+
+| What you have | Files to use | What you supply |
+| --- | --- | --- |
+| Your own model APIs | [compose.yaml](compose.yaml) | Chat, embedding and reranking endpoints. Add classification, graph extraction and API keys as appropriate |
+| A single machine | Add [compose.models.yaml](deploy/compose.models.yaml) | Three local GGUF files. Chat can also serve classification and graph extraction |
+| A compatible NVIDIA GPU | Add [compose.gpu.yaml](deploy/compose.gpu.yaml) | A GPU container runtime and an inference image compatible with the host |
+
+Run these commands from the repository root. If you ran the demo, stop Vite with `Ctrl+C` and run `cd ..`. For a new checkout, use the clone command above and enter `mcp-rag-agent`.
+
+```bash
+docker compose build init scanner
+docker compose up -d
+docker compose ps -a
+docker compose cp web:/instance/localhost-ca.crt ./localhost-ca.crt
+curl --cacert ./localhost-ca.crt https://127.0.0.1:8443/api/installation/status/
+```
+
+1. Wait until `init` and `migrate` exit successfully and `web` is healthy. Repeat the last command if the web server is still starting.
+2. Follow the [certificate instructions](docs/DEPLOY_128GB_EN.md#https) to trust the local CA created for your instance. Open the [workspace](https://127.0.0.1:8443/) and create the first administrator. There are no default credentials.
+3. If you need local inference, place your own `chat.gguf`, `embedding.gguf` and `rerank.gguf` in the directory below, outside the repository. Start the model services.
+
+```bash
+export MRA_MODEL_DIR="$HOME/mcp-rag-models"
+docker compose -f compose.yaml -f deploy/compose.models.yaml up -d
+docker compose exec -T web python /app/deploy/entry.py status
+```
+
+4. In **管理 → 模型管理** (Administration → Models), fetch the model list, verify the selection and enable each purpose. See the [model binding table](docs/DEPLOY_128GB_EN.md#models). The local services use `http://chat:8080`, `http://embedding:8080` and `http://rerank:8080` within the container network.
+5. Open **文件 → 上传文件** (Files → Upload), choose a UTF-8 text file and confirm. Wait for Q&A readiness. Ask about a specific fact in a new chat, open the citation and compare the answer with the source. Selecting a project group limits retrieval to authorized files in that group.
+
+> Each installation starts empty. Supply your own models, credentials and documents. The public model allowlist starts empty. [MinerU](docs/DEPLOY_128GB_EN.md#pdf) and [web search](docs/DEPLOY_128GB_EN.md#web-search) have no preset endpoints. Parsing requires your service, token file and an explicit library scope. Search requires your SearXNG instance and administrator approval. The frontend demo calls neither service.
+
+## 🧭 From files to citations
+
+```mermaid
+flowchart LR
+    UI["Vue · Liquid Glass"] <-->|"HTTPS / SSE"| API["Django ASGI"]
+    API --> Auth["Session · CSRF · file permissions"]
+    Auth --> Agent["Agent runtime"]
+    Agent -->|Allowed tools| MCP["Local MCP servers"]
+    Agent -->|Search| Search["Dense + BM25 · RRF"]
+    API -->|Upload| Q["Redis · Celery"]
+    Q --> Parse["Scan · parse · chunk"]
+    Parse --> Embed["Embedding"]
+    Embed --> M[("Milvus")]
+    Parse --> Graph["Graph extraction"]
+    M --> Search
+    Graph --> Search
+    Graph -->|Visible nodes| UI
+    Search --> Rerank["Reranker"]
+    Rerank --> Cite["Check source and access"]
+    PG[("PostgreSQL")] --> Cite
+    Cite --> LLM["Chat model"]
+    LLM --> API
+```
+
+| Feature | Where to look |
+| --- | --- |
+| Conversation and citations | The [Vue workspace](frontend/src/App.vue) renders streamed answers, activity and citations. The service checks access to the source in the current session |
+| Hybrid retrieval | [Retrieval services](backend/retrieval/services.py) fuse Milvus dense and BM25 results and pass candidates to the reranker |
+| 3D knowledge sphere | The [graph UI](frontend/src/features/knowledgeGraph/) uses spherical placement and quaternion rotation to navigate visible entities, relationships and sources |
+| Agents and tools | The [agent runtime](backend/agent_runtime/) scopes tools to the caller. The [MCP adapter](backend/agent_runtime/mcp.py) accepts trusted local read-only tools registered by the host |
+| Documents and indexing | [Ingestion jobs](backend/ingestion/tasks.py) handle parsing and publication. The [document module](backend/documents/) tracks access, versions and progress |
+| Graph recovery and diagnostics | [Batch records](backend/knowledge_graph/batch_receipts.py) support extraction recovery and source checks. [Request tracing](backend/agent_runtime/diagnostics.py) links the `X-Request-ID` response header to service logs |
+
+<a id="dgx"></a>
+
+## DGX Spark deployment and tuning
+
+These independent runs took place on **one DGX Spark in December 2026**. They used operator-supplied services and documents. The workloads changed between runs, so adding their peak rates would overstate capacity.
+
+### Work placement and concurrency
+
+| Component | Placement and capacity | What the limit controls |
+| --- | --- | --- |
+| Django ASGI, Celery and Redis | One web process and three single-slot workers for ingestion and general jobs, graph extraction, and resource sampling. Beat scheduled recurring jobs. | [Queue routing](backend/config/settings.py) keeps resource sampling separate from long jobs. Web process count is independent of active generations. |
+| Bonsai-2.5 and Inkling-2 | On December 3 the inference router admitted two requests per model. Both pairs completed concurrently. A third request to either busy model received HTTP 429. | On December 14 the workspace used Bonsai for chat, planning and classification, and Bonsai-2.5 for graph extraction. The two-model test measured the inference tier separately. |
+| MinerU Standard | On December 8 the GPU service took one file task at a time with up to 100 concurrent regions per file. An 11-page sample took 51.84 seconds in the parser. | The application separately limits independent OCR part submissions. |
+| EmbeddingGemma 2 | GPU BF16, 768 dimensions, up to 16 inputs per document write batch | [Batch writes](backend/model_gateway/gpu_document_batch.py) require a matching operator-supplied contract. The active index generation identifies the correct query model. |
+| PostgreSQL, Milvus and BGE | PostgreSQL holds scope, versions and evidence locations. Milvus supplies dense and BM25 candidates. BGE reranks query and passage pairs. | [Retrieval](backend/retrieval/services.py) fuses ranks and checks access, takes up to 140 candidates and sends batches of up to 64 to `bge-reranker-v2-m3`. Regular automatic Q&A uses at most 16 passages. |
+
+### A single 128 GB memory pool
+
+On December 12 Linux reported **119.69 GiB** of total memory and **17.89 GiB** available. The CPU and GPU share that pool. Process and container figures below are estimates. Mappings may overlap, so GPU figures must not be added to the system total a second time.
+
+| Service at sample time | Inkling | Bonsai | MinerU | BGE reranker | Milvus |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Estimated use (GiB) | 29.58 | 26.97 | 25.56 | 3.08 | 1.24 |
+
+The sample did not isolate embedding memory. These figures are observations, and the OS and other processes also use the pool. The December 3 balanced two-model test reached roughly 29.3 GiB available and swapped out about 213 MiB. Measure again with your own context length and simultaneous OCR traffic.
+
+### Keeping interactive work responsive
+
+- **Give chat priority.** The [load check](backend/ingestion/pipeline_pressure.py) samples at most once a second. Queued or running chat, or less than 10 GiB available on Linux, cuts [local image preparation](backend/ingestion/services.py) from up to 12 processes to 4. [OCR scheduling](backend/ingestion/ocr_pipeline.py) admits one outstanding part instead of two, lets existing work finish and [pauses vector precomputation](backend/ingestion/docx_warm.py).
+- **Overlap work, publish once.** On a warm, isolated instance a 365.2 MiB illustrated DOCX took **15.08 seconds** from the first server-side part to receipt confirmation. Deduplication reduced 1,651 image occurrences to 1,335 images in seven batches, preserving each source position. OCR took about 28 min 28 s while text and vectors progressed in parallel. By the end of parsing, 29,416 vectors had been precomputed. The index contained 45,333 chunks at readiness, **34 min 22 s** from the first part, excluding client internet transit.
+- **Follow the evidence.** In one read-only December 14 check, Milvus returned 100 candidates. BGE scored batches of 64 and 36, 16 passages reached the generator, and all seven citations passed source, version and permission checks. One trace illustrates the path and cannot estimate overall accuracy.
+
+The repository contains the application scheduler, retrieval code and model adapters. Supply your own weights, inference services, request limits and host memory guard.
+
+## 📚 Development and license
+
+To embed the workspace runtime in an existing Python application, run `python -m pip install ./backend` from the repository root. Use `from agent_runtime import AIApplication` and supply your own identity, knowledge and tool adapters.
+
+[Frontend](frontend/README.md) · [Backend and SDK](backend/README.md) · [Single-host deployment](docs/DEPLOY_128GB_EN.md) · [简体中文](README.md)
+
+Released under the [Apache License 2.0](LICENSE). Third-party components retain their licenses. See the [PAI chunker attribution](backend/ingestion/pai_chunking/PROVENANCE.md). Check the license of each model you choose.

@@ -1,0 +1,55 @@
+// Only fixed, reviewed messages cross from server errors into the upload UI.
+export const legacyWordFailureReasons = {
+  doc_converter_unavailable: '旧版 Word 转换服务暂不可用，原文件已保留。请联系管理员恢复处理。',
+  doc_conversion_failed: '旧版 Word 转换失败，原文件已保留。请联系管理员核对文件。',
+  doc_conversion_timeout: '旧版 Word 转换超时，原文件已保留。请联系管理员恢复处理。',
+  invalid_doc_package: '旧版 Word 文件未通过格式校验。请检查能否打开，或另存为 .docx 后上传。',
+  doc_conversion_result_invalid: '旧版 Word 转换结果未通过校验，原文件已保留。请联系管理员检查。',
+}
+
+const uploadFailureReasons: Record<string, string> = {
+  ...legacyWordFailureReasons,
+  model_changed: '原模型配置已变更，请重新上传。',
+  quota_unavailable: '处理容量尚未配置，请联系管理员。',
+  quota_exceeded: '处理容量不足，请联系管理员调整额度。',
+  disk_space_busy: '服务器正在写入资料或索引，请稍后继续上传。',
+  pdf_encrypted: 'PDF 需要打开密码，请提供可直接打开的文件。',
+  pdf_invalid: 'PDF 结构损坏或无法完整读取，请重新获取原文件。',
+  pdf_risk_inspection_incomplete: 'PDF 对象引用或结构校验不完整，请重新获取完整文件。',
+  pdf_page_limit: 'PDF 页数超过当前处理上限，请核对上传能力或联系管理员。',
+  pdf_pixel_limit: 'PDF 页面尺寸超过处理上限，请联系管理员检查。',
+  pdf_invalid_page_frame: 'PDF 页面尺寸或坐标无效，请重新获取原文件。',
+  mineru_geometry_unsupported: 'PDF 页面坐标暂不受支持，请联系管理员检查。',
+  mineru_preflight_failed: 'PDF 预检查未通过，请联系管理员查看具体原因。',
+  mineru_page_coverage_incomplete: '解析结果存在缺页，尚不能问答，请联系管理员恢复缺失页。',
+  mineru_part_manifest_invalid: 'PDF 分段与原文件的校验不一致，请联系管理员检查。',
+  mineru_part_submission_unknown: 'PDF 分段提交结果待核对，请联系管理员确认原任务，避免重复提交。',
+  mineru_page_limit: 'PDF 分段超过官方页数限制，尚不能问答，请联系管理员检查分段。',
+  mineru_parse_failed: '官方 PDF 解析失败，尚不能问答，请联系管理员查看原任务。',
+  mineru_submission_unknown: 'PDF 提交结果待核对，请联系管理员确认原任务，避免重复提交。',
+  mineru_local_preflight_failed: 'PDF 本地预处理失败，尚未提交官方解析，请联系管理员检查原任务。',
+  mineru_timeout: 'PDF 解析服务超时，请联系管理员恢复原任务。',
+  parser_timeout: '文件解析超时，请联系管理员恢复原任务。',
+  parse_timeout: '文件解析超时，请联系管理员恢复原任务。',
+  source_fingerprint_mismatch: '上传内容与原文件指纹不一致，请重新选择完整原文件。',
+  source_actor_not_authorized: '原上传者当前已无处理权限，请联系管理员。',
+  parser_service_not_authorized: '解析服务授权已失效，请联系管理员。',
+  upload_expired: '上传已过期，请重新上传原文件。',
+  worker_unavailable: '处理服务暂不可用，请稍后刷新状态。',
+  embedding_rebuild_required: 'Embedding 已变更，需要管理员重建索引。',
+  not_authorized_or_published: '当前文件尚未发布，或本人问答范围已停用。',
+  index_pending: '等待有效索引。',
+  index_verifying: '索引已建立，正在分批核验问答就绪状态。',
+  readiness_changed: '问答条件已变化，等待重新核验。',
+  publication_pending: '发布任务已记录，等待建立索引。',
+  publication_retry_pending: '发布暂未完成，等待后台重试。',
+  publication_failed: '发布未完成，需要管理员处理。',
+  publication_timeout: '发布处理超时，需要管理员检查原任务。',
+  publication_not_permitted: '当前发布资格不满足，请联系管理员。',
+  publication_source_invalid: '发布前原件完整性检查未通过，请联系管理员。',
+  publication_retry_exhausted: '发布重试已达到上限，请联系管理员查看具体原因。',
+}
+
+export function uploadFailureReason(code: unknown): string {
+  return typeof code === 'string' && Object.hasOwn(uploadFailureReasons, code) ? uploadFailureReasons[code]! : ''
+}

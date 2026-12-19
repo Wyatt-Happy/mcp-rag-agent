@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 340" width="1280" height="340" fill="none">
+  <defs>
+    <linearGradient id="canvas-bg" x1="0" y1="0" x2="1280" y2="340" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#070b14"/>
+      <stop offset="52%" stop-color="#0d1526"/>
+      <stop offset="100%" stop-color="#090f1d"/>
+    </linearGradient>
+    <radialGradient id="glow-blue" cx="22%" cy="46%" r="48%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-indigo" cx="84%" cy="28%" r="46%">
+      <stop offset="0%" stop-color="#6366f1" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#6366f1" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-cyan" cx="56%" cy="94%" r="42%">
+      <stop offset="0%" stop-color="#0071e3" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#0071e3" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="orbit-a" x1="6" y1="16" x2="58" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="55%" stop-color="#60a5fa"/>
+      <stop offset="100%" stop-color="#e0f2fe"/>
+    </linearGradient>
+    <linearGradient id="orbit-b" x1="58" y1="16" x2="6" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#818cf8"/>
+      <stop offset="55%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#bae6fd"/>
+    </linearGradient>
+    <linearGradient id="title-grad" x1="0" y1="0" x2="560" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f8fafc"/>
+      <stop offset="68%" stop-color="#e0f2fe"/>
+      <stop offset="100%" stop-color="#93c5fd"/>
+    </linearGradient>
+    <pattern id="grid" width="44" height="44" patternUnits="userSpaceOnUse">
+      <path d="M 44 0 L 0 0 0 44" fill="none" stroke="rgba(148,163,184,0.065)" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <rect width="1280" height="340" rx="28" fill="url(#canvas-bg)"/>
+  <rect width="1280" height="340" rx="28" fill="url(#glow-blue)"/>
+  <rect width="1280" height="340" rx="28" fill="url(#glow-indigo)"/>
+  <rect width="1280" height="340" rx="28" fill="url(#glow-cyan)"/>
+  <rect width="1280" height="340" rx="28" fill="url(#grid)"/>
+  <rect x="1" y="1" width="1278" height="338" rx="27" stroke="rgba(255,255,255,0.12)" stroke-width="1.5"/>
+
+  <g opacity="0.22" stroke="#7dd3fc" stroke-width="1.1">
+    <ellipse cx="1090" cy="170" rx="220" ry="72" transform="rotate(-18 1090 170)"/>
+    <ellipse cx="1090" cy="170" rx="220" ry="72" transform="rotate(24 1090 170)"/>
+    <circle cx="1090" cy="170" r="142" stroke-dasharray="4 6"/>
+  </g>
+  <g fill="#bae6fd">
+    <circle cx="964" cy="108" r="3" opacity="0.8"/>
+    <circle cx="1195" cy="218" r="3.5" opacity="0.9"/>
+    <circle cx="1042" cy="264" r="2.5" opacity="0.65"/>
+    <circle cx="1166" cy="86" r="2.5" opacity="0.7"/>
+  </g>
+  <circle cx="1090" cy="170" r="5" fill="#e0f2fe"/>
+  <circle cx="1090" cy="170" r="16" fill="#38bdf8" opacity="0.18"/>
+
+  <g transform="translate(86, 86)">
+    <rect width="168" height="168" rx="40" fill="rgba(15,23,42,0.72)" stroke="rgba(125,211,252,0.34)" stroke-width="1.6"/>
+    <circle cx="84" cy="84" r="56" fill="#38bdf8" opacity="0.14"/>
+    <g transform="translate(20, 20) scale(2)">
+      <path d="M55.98,22.45L56.33,23.91L56.36,25.46L56.16,27.08L55.75,28.75L55.14,30.44L54.34,32.14L53.37,33.84L52.24,35.53L50.95,37.19L49.51,38.81L47.94,40.38L46.26,41.90L44.46,43.34L42.57,44.70L40.60,45.96L38.57,47.13L36.49,48.19L34.37,49.14L32.23,49.96L30.09,50.65L27.95,51.21L25.84,51.62L23.77,51.89L21.75,52.01L19.79,51.98L17.92,51.79L16.14,51.44L14.47,50.93L12.92,50.25L11.52,49.41L10.28,48.41L9.23,47.26L8.39,45.98L7.78,44.59L7.41,43.13L7.26,41.62L7.34,40.08L7.64,38.54L8.15,37.00L8.97,35.52L10.40,36.07L10.24,37.57L10.12,38.93L10.15,40.18L10.31,41.32L10.60,42.34L11.00,43.24L11.52,44.04L12.14,44.75L12.88,45.37L13.74,45.92L14.73,46.39L15.85,46.77L17.11,47.07L18.48,47.26L19.98,47.34L21.58,47.32L23.27,47.17L25.04,46.91L26.87,46.54L28.74,46.04L30.65,45.43L32.57,44.72L34.48,43.90L36.38,42.98L38.25,41.97L40.07,40.88L41.82,39.72L43.50,38.49L45.09,37.21L46.58,35.88L47.96,34.53L49.22,33.15L50.34,31.77L51.33,30.38L52.18,29.01L52.89,27.66L53.45,26.35L53.88,25.07L54.18,23.83L54.45,22.61Z" fill="url(#orbit-a)"/>
+      <path d="M11.74,16.01L12.82,14.97L14.16,14.17L15.66,13.54L17.31,13.06L19.08,12.74L20.95,12.58L22.91,12.57L24.94,12.71L27.02,13.00L29.14,13.43L31.29,14.00L33.44,14.71L35.59,15.54L37.71,16.50L39.79,17.57L41.82,18.74L43.78,20.02L45.66,21.38L47.44,22.82L49.11,24.33L50.66,25.90L52.07,27.53L53.34,29.19L54.46,30.88L55.40,32.58L56.18,34.30L56.76,36.02L57.16,37.72L57.35,39.40L57.32,41.03L57.07,42.60L56.60,44.09L55.91,45.45L55.01,46.68L53.94,47.73L52.70,48.61L51.33,49.31L49.84,49.83L48.25,50.15L46.57,50.19L46.32,48.67L47.70,48.06L48.94,47.48L50.01,46.83L50.92,46.13L51.66,45.37L52.24,44.56L52.67,43.72L52.97,42.82L53.14,41.87L53.18,40.85L53.09,39.76L52.87,38.60L52.49,37.37L51.97,36.08L51.30,34.74L50.47,33.37L49.51,31.97L48.40,30.57L47.15,29.18L45.79,27.80L44.31,26.45L42.73,25.15L41.06,23.90L39.32,22.72L37.51,21.60L35.66,20.57L33.77,19.64L31.87,18.79L29.97,18.06L28.07,17.43L26.21,16.91L24.39,16.52L22.63,16.23L20.93,16.07L19.32,16.02L17.80,16.08L16.38,16.25L15.06,16.52L13.84,16.88L12.64,17.25Z" fill="url(#orbit-b)" opacity="0.92"/>
+      <path d="M32.00,22.72Q33.98,30.02 41.28,32.00Q33.98,33.98 32.00,41.28Q30.02,33.98 22.72,32.00Q30.02,30.02 32.00,22.72Z" fill="#f8fafc"/>
+    </g>
+  </g>
+
+  <g transform="translate(296, 118)">
+    <rect x="0" y="-22" width="248" height="28" rx="14" fill="rgba(56,189,248,0.12)" stroke="rgba(125,211,252,0.28)" stroke-width="1"/>
+    <circle cx="16" cy="-8" r="4" fill="#38bdf8"/>
+    <text x="28" y="-3.5" fill="#bae6fd" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', sans-serif" font-size="11.5" font-weight="600" letter-spacing="1.4">AGENTIC KNOWLEDGE WORKSPACE</text>
+
+    <text x="0" y="64" fill="url(#title-grad)" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', sans-serif" font-size="60" font-weight="700" letter-spacing="-1.2">MCP RAG Agent</text>
+    <text x="2" y="106" fill="rgba(203,213,225,0.88)" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Segoe UI', sans-serif" font-size="20" font-weight="400" letter-spacing="0.4">Apple Liquid Glass UI · 3D Knowledge Sphere · Hybrid RAG &amp; MCP Orchestration</text>
+
+    <g transform="translate(2, 134)" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', sans-serif" font-size="12.5" font-weight="500">
+      <rect x="0" y="0" width="128" height="30" rx="9" fill="rgba(255,255,255,0.06)" stroke="rgba(255,255,255,0.14)"/>
+      <text x="64" y="19.5" fill="#e2e8f0" text-anchor="middle">12 Theme Palettes</text>
+
+      <rect x="140" y="0" width="130" height="30" rx="9" fill="rgba(255,255,255,0.06)" stroke="rgba(255,255,255,0.14)"/>
+      <text x="205" y="19.5" fill="#e2e8f0" text-anchor="middle">Hybrid RRF + BGE</text>
+
+      <rect x="282" y="0" width="144" height="30" rx="9" fill="rgba(255,255,255,0.06)" stroke="rgba(255,255,255,0.14)"/>
+      <text x="354" y="19.5" fill="#e2e8f0" text-anchor="middle">Citation Verification</text>
+
+      <rect x="438" y="0" width="150" height="30" rx="9" fill="rgba(56,189,248,0.14)" stroke="rgba(125,211,252,0.34)"/>
+      <text x="513" y="19.5" fill="#bae6fd" text-anchor="middle">10s Zero-Backend Demo</text>
+    </g>
+  </g>
+</svg>

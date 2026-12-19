@@ -1,0 +1,41 @@
+# Add to compose.yaml to serve three operator-supplied GGUF files on the same machine.
+x-inference: &inference
+  image: ${MRA_INFERENCE_IMAGE:-ghcr.io/ggml-org/llama.cpp:server}
+  restart: unless-stopped
+  networks: [inference]
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  volumes:
+    - type: bind
+      source: ${MRA_MODEL_DIR:?Set MRA_MODEL_DIR to a directory containing chat.gguf, embedding.gguf and rerank.gguf}
+      target: /models
+      read_only: true
+      bind:
+        create_host_path: false
+
+services:
+  chat:
+    <<: *inference
+    command: ["-m", /models/chat.gguf, --alias, workspace-chat, --host, 0.0.0.0, --port, "8080",
+              --parallel, "2", --ctx-size, "32768", --threads, "4", --jinja, --no-webui]
+  embedding:
+    <<: *inference
+    command: ["-m", /models/embedding.gguf, --alias, workspace-embedding, --host, 0.0.0.0, --port, "8080",
+              --embedding, --pooling, mean, --parallel, "1", --ctx-size, "8192", --ubatch-size, "2048", --threads, "2", --no-webui]
+  rerank:
+    <<: *inference
+    command: ["-m", /models/rerank.gguf, --alias, workspace-rerank, --host, 0.0.0.0, --port, "8080",
+              --reranking, --pooling, rank, --parallel, "1", --ctx-size, "8192", --ubatch-size, "2048", --threads, "2", --no-webui]
+  web:
+    networks: [inference]
+  worker:
+    networks: [inference]
+  graph:
+    networks: [inference]
+  scheduler:
+    networks: [inference]
+
+networks:
+  inference: {internal: true}

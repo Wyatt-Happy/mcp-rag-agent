@@ -1,0 +1,12 @@
+# Optional overlay for a GPU-capable host. Keep the reranker on the CPU.
+x-accelerated: &accelerated
+  image: ${MRA_CUDA_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-cuda13}
+  gpus: all
+  environment:
+    LLAMA_ARG_N_GPU_LAYERS: "99"
+
+services:
+  chat:
+    <<: *accelerated
+  embedding:
+    <<: *accelerated

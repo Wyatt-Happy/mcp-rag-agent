@@ -1,0 +1,28 @@
+# Keep local instances, credentials, uploads and generated files out of Git.
+.runtime/
+local_data/
+*.sqlite*
+*.db
+*.key
+*.pem
+*.p12
+*.pfx
+*.log
+.env*
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+media/
+uploads/
+objects/
+backups/
+# Keep the backup implementation, but exclude any local artifacts beside it.
+!/operations/backups/
+/operations/backups/*
+!/operations/backups/*.py
+*.dump
+*.zip
+*.tar*
+*.whl

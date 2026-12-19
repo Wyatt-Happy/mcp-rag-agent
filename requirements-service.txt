@@ -1,0 +1,4 @@
+# Optional embedding of the agent runtime in a separate ASGI application.
+-r requirements.txt
+fastapi==0.168.0
+pydantic==2.14.4

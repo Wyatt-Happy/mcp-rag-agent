@@ -1,0 +1,274 @@
+# Run MCP RAG Agent on one 128 GB host
+
+[English home](../README_EN.md) · [中文](DEPLOY_128GB.md) · [DGX measurements](../README_EN.md#dgx)
+
+This walkthrough starts with an empty installation on a single Linux host. The frontend, backend, database, retrieval engine, workers and inference services can run together. You create the administrator, choose the models and supply the files. Start with a short UTF-8 text file. [PDF and OCR](#pdf) need an additional parser.
+
+| Goal | Path |
+| --- | --- |
+| Preview the interface | [Browser demo](../README_EN.md#start). No containers needed |
+| Connect your own model APIs | Follow steps 1–3, skip 4 and supply your endpoints in step 5 |
+| Start without any model service | Follow steps 1–6. Choose CPU or GPU in step 4 |
+| Plan capacity | See the [starting configuration](#capacity) and [historical measurements](../README_EN.md#dgx) |
+
+## 1. Prepare the host
+
+Use Bash and keep the same shell for these commands. The 128 GB figure describes RAM. On DGX Spark, the CPU and GPU share memory. Budget discrete GPU memory separately on other hardware. Plan disk space for images, build caches, model files, uploads, parsed outputs, indexes and backups.
+
+1. Install Git, curl, OpenSSL and a current Docker Engine with BuildKit and the `docker compose` plugin. See the [official Ubuntu instructions](https://docs.docker.com/engine/install/ubuntu/) for a new host.
+2. Use an account authorized to run Docker. The first build needs registry, system package, Python and npm access. The scanner updates virus definitions. You can supply weights offline.
+3. GPU users need a compatible driver and [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html). For ARM64 verify that the chosen inference image supports `linux/arm64` and the installed driver.
+
+```bash
+git --version
+docker version
+docker compose version
+uname -m
+free -h
+df -h .
+git clone --single-branch --branch main https://github.com/Wyatt-Happy/mcp-rag-agent.git
+cd mcp-rag-agent
+```
+
+Run subsequent commands in the repository root. If the host already has a Compose project of this name, choose a distinct `COMPOSE_PROJECT_NAME` before the first launch and keep using it. The example publishes only `127.0.0.1:8443`. To use another port, set `export MRA_HTTPS_PORT=9443` before launch and adjust the URLs below.
+
+## 2. Start the base services
+
+Graph support is on by default. Graph path reranking starts disabled. **Only for an empty database that will omit the graph**, run `export COMPOSE_FILE=compose.yaml:deploy/compose.no-graph.yaml` before building. Append `:deploy/compose.no-graph.yaml` to any new `COMPOSE_FILE` value in step 4 as well. With this [overlay](../deploy/compose.no-graph.yaml), skip the graph model and the `mra-graph` queue. The application refuses to detach an existing graph schema.
+
+```bash
+docker compose config -q
+docker compose build init scanner
+docker compose up -d
+docker compose ps -a
+```
+
+The [base Compose file](../compose.yaml) reuses one application image for several roles. [Startup dependencies](https://docs.docker.com/compose/how-tos/startup-order/) order initialization, database readiness, migrations and application startup.
+
+| Services | Work | Expected state |
+| --- | --- | --- |
+| `init` and `migrate` | Generate instance credentials and certificates, migrate the database | Both exit with code 0 |
+| `database` and `queue` | PostgreSQL 17 stores durable state. Redis delivers jobs | Healthy |
+| `milvus` | [Standalone Milvus](https://milvus.io/docs/install_standalone-docker.md) with embedded etcd and local storage | Healthy |
+| `scanner` | [ClamAV](https://docs.clamav.net/manual/Installing/Docker.html) scans uploads over a Unix socket | Healthy once definitions load |
+| `web` | Vue assets and Django ASGI on a single HTTPS origin | Healthy |
+| `bootstrap` | Provisions service identities and refreshes authorization anchors | Runs continuously and waits for first setup |
+| `worker`, `graph`, `collector` and `scheduler` | General work, graph extraction, resource sampling and one Beat scheduler | Begin consuming or scheduling after setup |
+
+The database, Redis, Milvus and inference ports stay inside Docker. Milvus relies on an internal network without separate Milvus authentication in this example. Keep untrusted containers off these networks.
+
+<a id="https"></a>
+
+## 3. Set up local HTTPS and the first administrator
+
+Once `web` is healthy, export the instance's public CA certificate.
+
+```bash
+docker compose cp web:/instance/localhost-ca.crt ./localhost-ca.crt
+openssl x509 -in ./localhost-ca.crt -noout -fingerprint -sha256
+curl --cacert ./localhost-ca.crt https://127.0.0.1:8443/api/installation/status/
+```
+
+1. Compare the fingerprint with the certificate you import into your own browser profile as a trusted certificate authority. Keep verification on. Only the public CA certificate belongs on the client.
+2. Open [https://127.0.0.1:8443/](https://127.0.0.1:8443/) on the host. Loopback refers to the browser's machine. On a headless server use a trusted management environment that can reach the host's loopback port. No public gateway is configured.
+3. Choose an administrator name and strong password. Click **初始化管理员**. The service reloads after initialization. Wait for it to return before signing in. An initialized instance opens the login page directly.
+4. Check the installation after signing in.
+
+```bash
+docker compose exec -T web python /app/deploy/entry.py status
+```
+
+Look for PostgreSQL TLS, Redis, Milvus, ClamAV and `Bootstrap ready`. The queues should include `celery`, `mra-graph` and `mra-resource`. Bound models can be empty at this stage. This read-only status report sends no documents or inference requests.
+
+## 4. Serve models locally if you need them
+
+The [inference overlay](../deploy/compose.models.yaml) uses [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md) with three GGUF files. Pick models suitable for your languages, task and context length. The directory is mounted read-only. Keep unrelated files out of it.
+
+| Filename | Requirements | Alias |
+| --- | --- | --- |
+| `chat.gguf` | Chat template and instruction following, optionally classification and graph extraction | `workspace-chat` |
+| `embedding.gguf` | Embedding model supporting `mean` pooling | `workspace-embedding` |
+| `rerank.gguf` | Cross-encoder reranker supporting `rank` pooling | `workspace-rerank` |
+
+Place a single file per role in `$HOME/mcp-rag-models`. For sharded distributions follow the publisher's merge instructions. Make sure the inference containers can read these files.
+
+```bash
+export MRA_MODEL_DIR="$HOME/mcp-rag-models"
+mkdir -p "$MRA_MODEL_DIR"
+ls -lh "$MRA_MODEL_DIR"/{chat,embedding,rerank}.gguf
+```
+
+<details>
+<summary>Optional example weights for a new installation</summary>
+
+Check the license, sizes and digests on the [Qwen2.5-3B-Instruct](https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/blob/main/qwen2.5-3b-instruct-q4_k_m.gguf), [Nomic Embed Text](https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF/blob/main/nomic-embed-text-v1.5.Q4_K_M.gguf) and [BGE Reranker](https://huggingface.co/gpustack/bge-reranker-v2-m3-GGUF/blob/main/bge-reranker-v2-m3-Q4_K_M.gguf) pages. This combination illustrates the configuration. The DGX measurements used different models. Choose appropriate models for long documents, multilingual search or advanced reasoning.
+
+These commands download weights from Hugging Face. Skip them if you have files already. Check available storage and accept the relevant licenses first.
+
+```bash
+export MRA_MODEL_DIR="$HOME/mcp-rag-models"
+(
+  set -eu
+  umask 077
+  mkdir -p "$MRA_MODEL_DIR"
+  cd "$MRA_MODEL_DIR"
+  for file in chat.gguf embedding.gguf rerank.gguf; do
+    if [ -e "$file" ]; then printf 'Already exists: %s\n' "$file"; exit 1; fi
+  done
+  curl -fL --retry 3 -C - -o chat.part \
+    https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf
+  curl -fL --retry 3 -C - -o embedding.part \
+    https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF/resolve/main/nomic-embed-text-v1.5.Q4_K_M.gguf
+  curl -fL --retry 3 -C - -o rerank.part \
+    https://huggingface.co/gpustack/bge-reranker-v2-m3-GGUF/resolve/main/bge-reranker-v2-m3-Q4_K_M.gguf
+  sha256sum chat.part embedding.part rerank.part
+)
+```
+
+Compare all three SHA-256 digests with the published values. Once they match, rename the files. Pin the versions and image digests in your own deployment records for repeatable upgrades.
+
+```bash
+(
+  set -eu
+  cd "$MRA_MODEL_DIR"
+  for role in chat embedding rerank; do
+    test -s "$role.part" && test ! -e "$role.gguf" || exit 1
+  done
+  for role in chat embedding rerank; do mv -n "$role.part" "$role.gguf"; done
+)
+```
+
+</details>
+
+Choose **one** configuration below. Run the same `export` lines again whenever you start a new shell. Preserve the project name and port.
+
+### CPU
+
+```bash
+export MRA_MODEL_DIR="$HOME/mcp-rag-models"
+export COMPOSE_FILE=compose.yaml:deploy/compose.models.yaml
+docker compose config -q
+docker compose up -d
+docker compose ps -a
+docker compose exec -T web python /app/deploy/entry.py status
+```
+
+### NVIDIA GPU
+
+The [GPU overlay](../deploy/compose.gpu.yaml) assigns chat and embeddings to the GPU. Reranking runs on the CPU. Use `MRA_CUDA_IMAGE` to select a [llama.cpp image](https://github.com/ggml-org/llama.cpp/blob/master/docs/docker.md) compatible with your platform and driver.
+
+```bash
+export MRA_MODEL_DIR="$HOME/mcp-rag-models"
+export COMPOSE_FILE=compose.yaml:deploy/compose.models.yaml:deploy/compose.gpu.yaml
+docker compose config -q
+docker compose up -d
+docker compose ps -a
+docker compose exec -T web python /app/deploy/entry.py status
+```
+
+Wait for all three models to load. If a service stays unavailable, check `docker compose logs --tail 50 chat embedding rerank` for architecture, model, permission or memory issues.
+
+<a id="models"></a>
+
+## 5. Connect your own endpoints
+
+Open **管理 → 模型管理** (Administration → Models). Choose a purpose, enter the API address and credentials, and click **获取并选择模型** to fetch the catalog. For the internal services above leave the key blank and use the base URL without `/v1`. Save each purpose separately.
+
+| Purpose | Local address | Model | Action |
+| --- | --- | --- | --- |
+| Chat 对话 | `http://chat:8080` | `workspace-chat` | Select, set as default, verify and open it. Confirm it appears in the new chat menu |
+| Embedding 向量 | `http://embedding:8080` | `workspace-embedding` | Verify and activate. Rebuild affected indexes after changing embedding models |
+| Reranking 重排 | `http://rerank:8080` | `workspace-rerank` | Verify and activate |
+| Classification 分类 | `http://chat:8080` | `workspace-chat` | Reuse chat or choose a dedicated service |
+| Graph extraction 图谱 | `http://chat:8080` | `workspace-chat` | Activate only after approving this service to process document contents |
+
+For an existing provider use a URL reachable from the containers. Within each container, `127.0.0.1` refers to that container. Chat requires a compatible catalog and streaming API. Embedding and reranking endpoints must support their respective inference tasks. Enter API keys only in the administrative UI and keep them out of Git.
+
+**Decide what can leave the host.** Chat can receive questions and evidence. Embedding, reranking, classification and graph models receive relevant text. Use an external service only when you authorize that transfer. Public model origins start disabled. Set `MRA_ALLOWED_HTTPS_ORIGINS` to comma-separated HTTPS origins with explicit ports, such as `https://api.example.com:443`. Run `docker compose up -d` again. Keep paths and credentials out of the allowlist.
+
+## 6. Ask your first question with a source
+
+1. Write a short UTF-8 text file with a fact you can verify, such as an event date and venue.
+2. Open **文件 → 上传文件**, select the file and confirm. Receipt at 100% is followed by classification, parsing, vector generation, index writes and verification.
+3. Open **处理进度**. Wait for Q&A readiness (`qa_ready=true` in the API). A classification timeout may route the file to the default library. Filing alone cannot establish that the model classified it successfully.
+4. Start **新聊天**. Select the available model and leave the project group unrestricted when using personal files. Ask for the fact, naming the file and requesting a citation.
+5. Compare the answer to the original. Click the source to verify the file, version and passage. A citation number alone cannot establish correctness. Graph extraction can finish after Q&A becomes available.
+
+<a id="capacity"></a>
+
+## 7. Tune for the available memory
+
+The [historical DGX runs](../README_EN.md#dgx) used their own inference configuration. The public Compose files start with these limits.
+
+| Component | Starting point | How to adjust |
+| --- | --- | --- |
+| Application | One web process, two concurrent Q&A slots and one graph extraction slot | Set `MRA_QA_SLOTS` and `MRA_GRAPH_SLOTS`, then run `docker compose up -d` |
+| Inference | Two chat slots sharing a 32,768-token allocation, 16,384 each. One slot per embedding and reranking service | Change `--parallel` and `--ctx-size` in the [model overlay](../deploy/compose.models.yaml). When reused, chat also handles classification and graph requests |
+| Background tasks | One single-slot worker per queue and one Beat process | Keep resource sampling independent. Observe memory and queue depth before raising concurrency |
+| Uploads | 512 MiB per file, 5 GiB per user, 100 GiB each for the workspace and library | Change the byte limits in [compose.yaml](../compose.yaml). Quotas reserve no disk. Parsers may impose separate limits |
+
+Use `free -h` for host memory and `docker compose stats --no-stream` for process groups. Use total available memory on a unified-memory system. Load chat first, then add embedding, reranking and OCR. Reduce concurrency or context length when memory runs low, or choose a smaller quantized model. Latency depends on hardware and workload.
+
+<a id="pdf"></a>
+
+## 8. Optional PDF and OCR
+
+The [MinerU Tasks client](../backend/ingestion/mineru_local_client.py) expects a compatible service. The base stack excludes parser servers and weights. A standalone `/file_parse` endpoint does not implement the required task protocol.
+
+- Supply a service compatible with MinerU 4.3 Tasks and a Bearer token. It needs `/v1/tasks`, uploads, progress and `/v1/files/{id}/content`. The client requires a numeric HTTP loopback address with an explicit port.
+- Run the parser in the calling worker's network namespace or provide a controlled loopback-only endpoint there. The host and containers have separate loopback addresses. Provide the same access to web preprocessing if enabled.
+- After installation, read `Workspace library ID` in the status command from step 3. Set `MCP_RAG_MINERU_LOCAL_API_URL`, `MCP_RAG_MINERU_LOCAL_API_KEY_FILE` and `MCP_RAG_MINERU_ALLOWED_KB_IDS` for `bootstrap`, `worker` and `web` in a private Compose override outside Git. Use a comma-separated list of approved library IDs. An empty list denies every library. Mount your token file read-only at the specified container path and grant the application user read access.
+- Append the absolute path to your override to `COMPOSE_FILE`, separating files with a colon. Start with `compose.yaml` if the variable is unset. Run `docker compose config -q` and `docker compose up -d`. Check the library scope again. An allowed scope does not verify the parser connection or the token.
+- **The optional public SDK uploads document contents.** Only choose it on a separate installation where you approve this transfer. Set the library scope, leave the local URL empty and provide `MCP_RAG_MINERU_ALLOW_PUBLIC=1`, `MCP_RAG_MINERU_PUBLIC_API_URL` (a verified HTTPS endpoint with path `/api/v4`) and `MCP_RAG_MINERU_API_KEY_FILE`. Local processing approval cannot authorize a switch to public processing. Keep tokens out of URLs, the UI and Git.
+
+<a id="web-search"></a>
+
+### Optional web search
+
+1. Provide your own SearXNG service with JSON output enabled. The workspace accepts HTTP on a numeric loopback or private IP, optionally with a port. Loopback refers to the calling container's network namespace. Omit credentials and query strings.
+2. Set `MCP_RAG_WEB_SEARCH_URL` on `web` and `worker` in an override outside Git. Set `MCP_RAG_WEB_SEARCH_ENGINES` only to restrict engines. Load the override as described above and run the status command from step 3. Expect `Web search disabled`. If it reports `not configured`, check the URL and the container environment.
+3. Open **Administration → Models → Web search**, enter a reason and enable it. Search terms go to your SearXNG instance and may reach the engines it uses. Leave this off for sensitive queries. To disable, turn off the administrator switch before removing the settings and reloading the services.
+
+Plain text Q&A needs neither integration. The repository does not grant access to a parser or search service.
+
+## 9. Troubleshooting and upgrades
+
+For an API failure, copy the `X-Request-ID` response header from the browser network panel and look for the corresponding `request_id` in service logs. Graph extraction retains reusable batch records. Recovery checks the source and evidence, distinguishing discarded candidates from a batch with no supporting passage.
+
+| Symptom | Where to look |
+| --- | --- |
+| Initialization or migration exits nonzero | First error, disk space and matching instance volumes. Preserve the volumes |
+| Browser cannot connect | Web health, port, certificate fingerprint and browser location |
+| Empty model menu | Endpoint reachability from containers, model readiness, credentials, purpose and chat availability |
+| Upload stalls | Scanner, service identities, three active queues, scheduler and fresh capacity observations. Inspect the failing stage |
+| No search results | Readiness, access, project scope, embedding model and active index generation |
+| Incorrect answer | Inspect the cited passage. If retrieval is correct, review model language support, instruction following and context size |
+
+Keep the same project name and Compose environment. Redact filenames and private service details before sharing logs.
+
+```bash
+docker compose ps -a
+docker compose logs --tail 60 init migrate bootstrap web
+docker compose logs --tail 60 worker graph collector scheduler
+docker compose logs --tail 60 scanner milvus
+```
+
+**Stop and resume** with the same volumes.
+
+```bash
+docker compose stop
+docker compose up -d
+docker compose exec -T web python /app/deploy/entry.py status
+```
+
+**Before upgrading**, record your Git revision, images and configuration. Quiesce writes and back up a consistent set of volumes including `postgres`, `vectors`, `runtime`, `instance`, `anchors`, `signer`, `db-auth`, `redis-auth` and `https`. Separately protect your weights, parser configuration and secrets. Avoid `down -v`. Proceed once you have a recoverable backup.
+
+```bash
+git pull --ff-only
+docker compose build init scanner
+docker compose up -d
+docker compose ps -a
+docker compose exec -T web python /app/deploy/entry.py status
+```
+
+For a rollback involving schema changes, restore the corresponding code, images and a consistent set of volumes from the same point in time.

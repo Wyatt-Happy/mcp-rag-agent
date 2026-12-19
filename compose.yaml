@@ -1,0 +1,202 @@
+name: mcp-rag-agent
+
+x-runtime: &runtime
+  image: ${COMPOSE_PROJECT_NAME}-workspace:local
+  pull_policy: never
+  init: true
+  read_only: true
+  tmpfs:
+    - /tmp:rw,nosuid,nodev,size=2g
+  restart: unless-stopped
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+  pids_limit: 256
+  networks: [internal, services]
+  environment:
+    MCP_RAG_WORKSPACE_QA_CONCURRENCY: ${MRA_QA_SLOTS:-2}
+    MCP_RAG_GRAPH_EXTRACT_CONCURRENCY: ${MRA_GRAPH_SLOTS:-1}
+    MCP_RAG_MAX_UPLOAD_BYTES: "536870912"
+    MCP_RAG_WORKSPACE_USER_UPLOAD_BYTES: "5368709120"
+    MCP_RAG_WORKSPACE_SYSTEM_UPLOAD_BYTES: "107374182400"
+    MCP_RAG_KB_UPLOAD_QUOTA_BYTES: "107374182400"
+    MCP_RAG_KB_MODEL_TOKEN_BUDGET: "10000000"
+    MCP_RAG_PARSE_TIMEOUT_SECONDS: "7200"
+    MCP_RAG_MODEL_ALLOWED_PUBLIC_ORIGINS: ${MRA_ALLOWED_HTTPS_ORIGINS:-}
+    MCP_RAG_AGENT_MODEL_PLANNER_ENABLED: "1"
+    MCP_RAG_DIALOGUE_AGENT_ENABLED: "1"
+    OMP_NUM_THREADS: "2"
+    OPENBLAS_NUM_THREADS: "1"
+  volumes:
+    - instance:/instance:ro
+    - runtime:/runtime
+    - anchors:/anchors:ro
+    - scan-socket:/scanner:ro
+  depends_on:
+    migrate: {condition: service_completed_successfully}
+    queue: {condition: service_healthy}
+    milvus: {condition: service_healthy}
+
+services:
+  init:
+    image: ${COMPOSE_PROJECT_NAME}-workspace:local
+    build: .
+    pull_policy: never
+    user: "0:0"
+    network_mode: none
+    entrypoint: [python, /app/deploy/init.py]
+    volumes:
+      - instance:/instance
+      - runtime:/runtime
+      - db-auth:/db-auth
+      - redis-auth:/redis-auth
+      - anchors:/anchors
+      - signer:/signer
+      - https:/https
+
+  database:
+    image: postgres:17.6-alpine3.22
+    restart: unless-stopped
+    networks: [internal]
+    depends_on:
+      init: {condition: service_completed_successfully}
+    environment:
+      POSTGRES_DB: workspace
+      POSTGRES_PASSWORD_FILE: /db-auth/admin
+    command: [postgres, -c, ssl=on, -c, ssl_cert_file=/db-auth/server.crt, -c, ssl_key_file=/db-auth/server.key]
+    volumes:
+      - postgres:/var/lib/postgresql/data
+      - db-auth:/db-auth:ro
+      - ./deploy/create-role.sh:/docker-entrypoint-initdb.d/01-role.sh:ro
+    healthcheck:
+      test: [CMD, pg_isready, -h, "127.0.0.1", -U, postgres, -d, workspace]
+      interval: 5s
+      timeout: 4s
+      retries: 45
+
+  queue:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    networks: [internal]
+    depends_on:
+      init: {condition: service_completed_successfully}
+    command: [redis-server, /redis-auth/redis.conf]
+    volumes:
+      - redis-auth:/redis-auth:ro
+    healthcheck:
+      test: [CMD-SHELL, 'redis-cli ping | grep -q NOAUTH']
+      interval: 5s
+      timeout: 4s
+      retries: 30
+
+  milvus:
+    image: ${MRA_MILVUS_IMAGE:-milvusdb/milvus:v2.6.17}
+    restart: unless-stopped
+    networks: [internal]
+    command: [milvus, run, standalone]
+    environment:
+      ETCD_USE_EMBED: "true"
+      ETCD_DATA_DIR: /var/lib/milvus/etcd
+      ETCD_CONFIG_PATH: /milvus/configs/embedEtcd.yaml
+      COMMON_STORAGETYPE: local
+      DEPLOY_MODE: STANDALONE
+    volumes:
+      - vectors:/var/lib/milvus
+      - ./deploy/etcd.yaml:/milvus/configs/embedEtcd.yaml:ro
+    shm_size: 1gb
+    healthcheck:
+      test: [CMD, curl, -fsS, "http://127.0.0.1:9091/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 36
+
+  scanner:
+    image: ${COMPOSE_PROJECT_NAME}-scanner:local
+    build:
+      context: .
+      dockerfile: deploy/Scanner.Dockerfile
+    pull_policy: never
+    restart: unless-stopped
+    networks: [services]
+    volumes:
+      - scan-socket:/tmp
+      - signatures:/var/lib/clamav
+    healthcheck:
+      test: [CMD-SHELL, 'test -S /tmp/clamd.sock && clamdscan --ping 1']
+      interval: 30s
+      start_period: 180s
+      timeout: 8s
+      retries: 8
+
+  migrate:
+    <<: *runtime
+    command: [migrate]
+    restart: "no"
+    depends_on:
+      database: {condition: service_healthy}
+      queue: {condition: service_healthy}
+      milvus: {condition: service_healthy}
+
+  bootstrap:
+    <<: *runtime
+    command: [bootstrap]
+    volumes:
+      - instance:/instance:ro
+      - runtime:/runtime
+      - anchors:/anchors
+      - signer:/signer
+
+  web:
+    <<: *runtime
+    command: [web]
+    volumes:
+      - instance:/instance:ro
+      - runtime:/runtime
+      - anchors:/anchors:ro
+      - scan-socket:/scanner:ro
+      - https:/https:ro
+    ports:
+      - "127.0.0.1:${MRA_HTTPS_PORT:-8443}:8443"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import ssl, urllib.request; urllib.request.urlopen('https://127.0.0.1:8443/api/installation/status/', context=ssl.create_default_context(cafile='/instance/localhost-ca.crt'), timeout=5).close()"
+      interval: 20s
+      timeout: 8s
+      retries: 8
+      start_period: 25s
+
+  worker:
+    <<: *runtime
+    command: [worker]
+    stop_grace_period: 2m
+
+  graph:
+    <<: *runtime
+    command: [graph]
+
+  collector:
+    <<: *runtime
+    command: [collector]
+
+  scheduler:
+    <<: *runtime
+    command: [scheduler]
+
+networks:
+  internal: {internal: true}
+  services: {}
+
+volumes:
+  instance:
+  runtime:
+  db-auth:
+  redis-auth:
+  postgres:
+  vectors:
+  signatures:
+  scan-socket:
+  anchors:
+  signer:
+  https:
