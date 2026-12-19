@@ -4,14 +4,14 @@ import json
 import secrets
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from cryptography.fernet import Fernet
 from django.contrib.auth import get_user_model
 from django.test import Client, TestCase, override_settings
 
 from conversation.models import Conversation
-from model_gateway import configuration
+from model_gateway import configuration, dependencies, embeddings
 from model_gateway.models import ModelAvailability, ModelBinding, ModelConfiguration
 
 
@@ -108,7 +108,7 @@ class WorkspaceStartupTests(TestCase):
         self.assertEqual(self.client.get(f'{history}{own.pk}/').json()['id'], own.pk)
         self.assertEqual(self.client.get(f'{history}{private.pk}/').status_code, 404)
 
-    def test_embedding_inventory_separates_the_effective_writer_from_editable_models(self):
+    def _embedding_inventory(self):
         self.install()
         url = '/api/model-configurations/?purpose=embedding'
         self.assertIn(self.client.get(url).status_code, (401, 403))
@@ -136,28 +136,113 @@ class WorkspaceStartupTests(TestCase):
         ModelBinding.objects.create(purpose='embedding', profile=reader, revision=1)
         self.assertEqual(self.client.get(url).json()['effective_embedding'],
                          {'status': 'configured', 'managed': False, 'label': reader.label})
+        self.assertEqual([row['id'] for row in self.client.get(url).json()['results']], [reader.pk])
+        probe = {'purpose': 'embedding', 'use_current': True}
+        with patch.object(embeddings, 'embedding_client_from_configuration') as client:
+            response = self.post('/api/model-configurations/test/', probe)
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(response.json(), {'code': 'embedding_changed'})
+            client.assert_not_called()
         writer = profile('writer', provider='sentence_transformers', contract_sha256=contract, quantization='bf16')
         ModelBinding.objects.create(purpose='embedding_write', profile=writer, revision=1)
         unavailable = {'status': 'unavailable', 'managed': True, 'label': None}
         self.assertEqual(self.client.get(url).json()['effective_embedding'], unavailable)
         configuration._open_verified_profile(writer, embedding_write=True)
+        return reader, writer
+
+    def test_embedding_inventory_separates_the_effective_writer_from_editable_models(self):
+        reader, writer = self._embedding_inventory()
+        url = '/api/model-configurations/?purpose=embedding'
         data = self.client.get(url).json()
         self.assertEqual(data['effective_embedding'], {'status': 'configured', 'managed': True, 'label': writer.label})
         self.assertEqual(data['current']['profile_id'], reader.pk)
-        self.assertEqual([row['id'] for row in data['results']], [reader.pk])
-        self.assertNotIn(writer.pk, [row['profile_id'] for row in data['availability']])
-        for private in ('embedding_write', 'secret_ref', 'dependency_digest', writer.configuration['endpoint'], contract):
+        self.assertEqual(data['results'], [])
+        self.assertEqual(data['availability'], [])
+        self.assertEqual(data['registered_models'], [])
+        for private in ('embedding_write', 'secret_ref', 'dependency_digest',
+                        writer.configuration['endpoint'], writer.configuration['contract_sha256']):
             self.assertNotIn(private, repr(data))
         readiness = self.client.get('/api/management/readiness/').json()['checks']
         check = next(item for item in readiness if item['code'] == 'embedding_model')
         self.assertTrue(check['configured'])
         self.assertIn(writer.label, check['message'])
         ModelAvailability.objects.filter(profile=writer).update(is_open=False)
+        unavailable = {'status': 'unavailable', 'managed': True, 'label': None}
         self.assertEqual(self.client.get(url).json()['effective_embedding'], unavailable)
         with patch.object(configuration, 'EMBEDDING_GEMMA_GPU_CONTRACT', ''):
             data = self.client.get(url).json()
             self.assertEqual(data['effective_embedding'], unavailable)
-            self.assertEqual([row['id'] for row in data['results']], [reader.pk])
+            self.assertEqual(data['results'], [])
+
+    def test_managed_embedding_rejects_old_actions_without_reusing_credentials(self):
+        reader, writer = self._embedding_inventory()
+        base = '/api/model-configurations/'
+        previous = {'purpose': 'embedding', 'endpoint': reader.configuration['endpoint'],
+                    'profile_id': reader.pk, 'model': reader.configuration['model'], 'api_key': ''}
+        with patch('model_gateway.views.probe_models') as catalog, \
+                patch.object(embeddings, 'embedding_client_from_configuration') as client:
+            for path, body in [('', previous), ('test/', previous),
+                               (f'{reader.pk}/activate/', {'expected_revision': 1}),
+                               (f'{reader.pk}/disable/', {'expected_revision': 1})]:
+                response = self.post(base + path, body)
+                self.assertEqual(response.status_code, 409)
+                self.assertEqual(response.json(), {'code': 'embedding_managed'})
+            catalog.assert_not_called()
+            client.assert_not_called()
+        self.assertEqual(dependencies.embedding_write_snapshot()['profile_id'], writer.pk)
+        self.assertEqual(ModelConfiguration.objects.count(), 2)
+
+    def test_managed_probe_uses_only_fixed_inputs_and_keeps_bindings(self):
+        reader, writer = self._embedding_inventory()
+        url = '/api/model-configurations/test/'
+        payload = {'purpose': 'embedding', 'use_current': True}
+        before = list(ModelBinding.objects.order_by('pk').values())
+        with patch.object(embeddings, 'embedding_client_from_configuration') as client:
+            for extra in ({'profile_id': reader.pk}, {'endpoint': reader.configuration['endpoint']},
+                          {'api_key': ''}, {'use_current': 1}, {'purpose': 'chat'}, {'model': reader.label},
+                          {'input': 'untrusted'}, {'use_current': False}):
+                self.assertEqual(self.post(url, {**payload, **extra}).status_code, 400)
+            with patch('model_gateway.configuration.current_administrator', return_value=None):
+                self.assertEqual(self.post(url, payload).status_code, 403)
+            client.assert_not_called()
+            response = self.post(url, payload)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json(), {'source': 'current_embedding', 'label': writer.label})
+            client.assert_called_once_with(dependencies.embedding_write_snapshot())
+            self.assertEqual(client.return_value.call_args_list, [
+                call(embeddings.EMBEDDING_PROBE_TEXT, input_type='query'),
+                call(embeddings.EMBEDDING_PROBE_TEXT, input_type='document'),
+            ])
+        self.assertEqual(list(ModelBinding.objects.order_by('pk').values()), before)
+
+    def test_managed_probe_stops_on_changes_and_sanitizes_failures(self):
+        _, writer = self._embedding_inventory()
+        url = '/api/model-configurations/test/'
+        payload = {'purpose': 'embedding', 'use_current': True}
+        with patch.object(embeddings, 'embedding_client_from_configuration') as client:
+            client.return_value.side_effect = [None, RuntimeError('synthetic upstream detail')]
+            response = self.post(url, payload)
+            self.assertEqual(response.status_code, 503)
+            self.assertEqual(response.json(), {'code': 'embedding_unavailable'})
+            client.return_value.reset_mock()
+            client.return_value.side_effect = lambda *a, **kw: ModelAvailability.objects.filter(
+                profile=writer).update(is_open=False)
+            response = self.post(url, payload)
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(response.json(), {'code': 'embedding_changed'})
+            self.assertEqual(client.return_value.call_count, 1)
+            client.reset_mock()
+            self.assertEqual(self.post(url, payload).status_code, 409)
+            client.assert_not_called()
+
+    def test_managed_probe_rechecks_permissions_between_requests(self):
+        _, writer = self._embedding_inventory()
+        with patch.object(embeddings, 'embedding_client_from_configuration') as client:
+            client.return_value.side_effect = lambda *a, **kw: get_user_model().objects.filter(
+                pk=writer.created_by_id).update(is_active=False)
+            response = self.post('/api/model-configurations/test/', {'purpose': 'embedding', 'use_current': True})
+            self.assertEqual(response.status_code, 403)
+            self.assertEqual(client.return_value.call_count, 1)
 
     @override_settings(MCP_RAG_MODEL_ENDPOINT='', MCP_RAG_MODEL_NAME='', MCP_RAG_MODEL_ALLOWED_PUBLIC_ORIGINS=())
     def test_setup_is_offline_then_only_contacts_the_configured_provider(self):

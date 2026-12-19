@@ -45,25 +45,33 @@ test('embedding shows the effective model in the same compact connection form as
   assert.ok(rerankControls.some(([type, , label]) => type === 'button' && label.includes('获取并选择模型')))
   await card().props.onClick()
   await settle()
-  assert.deepEqual(controls(), rerankControls)
-  assert.equal(vnodeText(tree.value).split(managed.label).length, 3)
+  assert.deepEqual(controls().map(([type, kind]) => [type, kind]), rerankControls.map(([type, kind]) => [type, kind]))
+  const saved = () => vnodeNodes(tree.value).find(n => n.type === 'ul' && n.props?.class === 'model-profiles')
+  assert.match(vnodeText(saved()), /托管向量模型\s*当前启用/)
+  assert.equal(vnodeNodes(saved()).filter(n => n.type === 'li' && n.props.class.includes('is-current')).length, 1)
+  assert.ok(vnodeNodes(saved()).some(n => n.type === 'small' && n.props.class.includes('green') && vnodeText(n) === '当前启用'))
   assert.match(vnodeText(tree.value), /Embedding 模型\s*·\s*服务连接/)
   assert.match(vnodeText(connection()), /API 地址.*API Key.*已选模型\s*托管向量模型/s)
-  assert.doesNotMatch(vnodeText(tree.value), /普通绑定|服务端管理|向量写入|跳过向量|当前启用/)
-  assert.equal(vnodeNodes(connection()).find(n => n.type === 'details').props.open, false)
-  assert.match(vnodeText(tree.value), /普通模型/)
+  assert.doesNotMatch(vnodeText(tree.value), /绑定|服务端管理|向量写入|跳过向量|普通模型|本地已登记|填入编辑|停用/)
+  assert.ok(button(n => vnodeText(n) === '测试连通性' && !n.props.disabled))
+  data.results = []
+  data.bindings = []
+  await button(n => n.props?.['aria-label'] === '刷新').props.onClick()
+  await settle()
+  assert.match(vnodeText(saved()), /托管向量模型\s*当前启用/)
+  assert.match(vnodeText(tree.value), /共\s*1\s*项/)
   data.effective_embedding = { managed: true, status: 'unavailable', label: null }
   await button(n => n.props?.['aria-label'] === '刷新').props.onClick()
   await settle()
   assert.doesNotMatch(card().props.class, /is-ready/)
   assert.match(vnodeText(card()), /暂不可用/)
-  assert.doesNotMatch(vnodeText(tree.value), /托管向量模型/)
+  assert.doesNotMatch(vnodeText(tree.value), /托管向量模型|当前启用|未绑定/)
   data.bindings = []
   for (const effective of [{ managed: false, status: 'unconfigured', label: null }, managed]) {
     data.effective_embedding = effective
     await button(n => n.props?.['aria-label'] === '刷新').props.onClick()
     await settle()
-    assert.deepEqual(controls(), rerankControls)
+    if (!effective.managed) assert.deepEqual(controls(), rerankControls)
   }
   assert.match(vnodeText(connection()), /已选模型\s*托管向量模型/)
   data.effective_embedding = { ...managed, label: 'Example 2 GPU BF16' }
@@ -94,7 +102,7 @@ test('only the effective embedding controls the card, independently of registrat
     data.effective_embedding = { status, managed: isManaged, label: null }
     await work.refresh()
     assert.deepEqual(work.modelCard('embedding'), { label, configured: false, managed: isManaged })
-    assert.equal(work.overview.value.embedding.activeProfile.id, editable.id)
+    assert.equal(work.overview.value.embedding.activeProfile?.id, isManaged ? undefined : editable.id)
   }
   data.effective_embedding = { ...managed, managed: false }
   await work.refresh()
@@ -123,7 +131,7 @@ test('invalid effective metadata clears its own card, including on refresh or pe
   }
 })
 
-test('managed embedding skips preset writes even for old presets, explicit ordinary actions keep their own revision', async t => {
+test('managed embedding rejects stale ordinary actions and skips even old preset bindings', async t => {
   const { useModelConfigurations } = await import('./src/features/models/useModelConfigurations.ts')
   const work = useModelConfigurations(async () => ({}))
   const calls = []
@@ -147,10 +155,103 @@ test('managed embedding skips preset writes even for old presets, explicit ordin
   await work.applyPreset({ ...preset, bindings: { ...preset.bindings, embedding: { profile_id: second.id }, chat: { profile_id: chat.id } } })
   assert.deepEqual(calls, [['/api/model-configurations/1/activate/', { expected_revision: 0 }]])
   assert.match(work.notice.value, /跳过.*向量/)
+  assert.equal(work.profiles.value.length, 0)
+  work.copy(second)
+  assert.equal(work.form.value.profile_id, null)
   await work.operate(second, 'activate')
-  assert.deepEqual(calls[1], ['/api/model-configurations/13/activate/', { expected_revision: 7 }])
-  assert.match(work.notice.value, /向量模型未变/)
+  await work.operate(editable, 'disable')
+  work.models.value = ['editable']
+  work.form.value.model = 'editable'
+  await work.save()
+  assert.equal(await work.applyBatchSelection(['editable'], 'editable'), null)
+  assert.equal(calls.length, 1)
   assert.equal(work.modelCard('embedding').label, managed.label)
+})
+
+test('the active connection probe never submits the old profile, credentials or endpoint', async t => {
+  const { useModelConfigurations } = await import('./src/features/models/useModelConfigurations.ts')
+  const work = useModelConfigurations(async () => ({}))
+  const probes = []
+  let result = { source: 'current_embedding', label: managed.label }
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (options.method !== 'POST') return { ok: true, json: async () => ({ ...blank, effective_embedding: managed }) }
+    probes.push([url, JSON.parse(options.body)])
+    return { ok: true, json: async () => result }
+  })
+  work.form.value = { profile_id: null, api_key: 'unused', endpoint: 'https://stale.example.test/v1', model: 'editable' }
+  work.purpose.value = 'embedding'
+  await work.refresh()
+  assert.deepEqual(work.form.value, { profile_id: null, api_key: '', endpoint: '', model: '' })
+  await work.testConnection()
+  assert.deepEqual(probes, [['/api/model-configurations/test/', { purpose: 'embedding', use_current: true }]])
+  assert.equal(work.error.value, '')
+  assert.match(work.notice.value, /连接正常/)
+  assert.deepEqual(work.models.value, [])
+  result = { ...result, label: 'different' }
+  await work.testConnection()
+  assert.equal(work.notice.value, '')
+  assert.ok(work.error.value)
+})
+
+test('an old embedding editor refreshes the managed snapshot on a targeted conflict without retrying', async t => {
+  const { useModelConfigurations } = await import('./src/features/models/useModelConfigurations.ts')
+  const work = useModelConfigurations(async () => ({}))
+  let writes = 0
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (options.method !== 'POST') return { ok: true, json: async () => writes
+      ? { ...blank, effective_embedding: managed } : { ...blank, results: [editable] } }
+    writes++
+    return { status: 409, ok: false, json: async () => ({ code: 'embedding_managed' }) }
+  })
+  await work.changePurpose('embedding')
+  await work.operate(editable, 'activate')
+  assert.equal(writes, 1)
+  assert.equal(work.error.value, '')
+  assert.equal(work.notice.value, '')
+  assert.equal(work.modelCard('embedding').label, managed.label)
+  assert.deepEqual(work.profiles.value, [])
+})
+
+test('a late probe cannot replace a different tab and a denied probe clears stale active state', async t => {
+  const { useModelConfigurations } = await import('./src/features/models/useModelConfigurations.ts')
+  const work = useModelConfigurations(async () => ({}))
+  let release
+  const gate = new Promise(r => { release = r })
+  let calls = 0
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (options.method !== 'POST') return { ok: true, json: async () => url.endsWith('=embedding')
+      ? { ...blank, effective_embedding: managed } : blank }
+    if (++calls === 1) {
+      await gate
+      return { ok: true, json: async () => ({ source: 'current_embedding', label: managed.label }) }
+    }
+    return { ok: false, status: 403 }
+  })
+  await work.changePurpose('embedding')
+  const pending = work.testConnection()
+  await settle()
+  await work.changePurpose('rerank')
+  release()
+  await pending
+  assert.equal(work.notice.value, '')
+  assert.equal(work.purpose.value, 'rerank')
+  await work.changePurpose('embedding')
+  await work.testConnection()
+  assert.equal(work.modelCard('embedding').configured, false)
+  assert.match(work.error.value, /权限/)
+  assert.equal(work.notice.value, '')
+})
+
+test('an unrelated binding conflict still surfaces without auto-retrying the operation', async t => {
+  const { useModelConfigurations } = await import('./src/features/models/useModelConfigurations.ts')
+  const work = useModelConfigurations(async () => ({}))
+  const requests = t.mock.method(globalThis, 'fetch', async (url, options) => options.method !== 'POST'
+    ? { ok: true, json: async () => ({ ...blank, results: [editable] }) }
+    : { ok: false, status: 409, json: async () => ({ detail: 'changed' }) })
+  await work.changePurpose('embedding')
+  await work.operate(editable, 'activate')
+  assert.equal(requests.mock.callCount(), 2)
+  assert.match(work.error.value, /配置已变更/)
 })
 
 test('legacy writer endpoints are not editable even if included as ordinary embedding profiles', async t => {

@@ -81,6 +81,11 @@ function inventory(value: unknown, requested: Purpose): value is Inventory {
 }
 
 function editableInventory(data: Inventory): Inventory {
+  // Older responses can contain both a managed writer and retired reader profiles.
+  if (data.effective_embedding?.managed) {
+    return { ...data, results: [], registered_models: [], availability: [],
+      bindings: data.bindings.filter(row => row.purpose !== 'embedding_write' && row.purpose !== 'embedding') }
+  }
   const writer = data.bindings.find(row => row.purpose === 'embedding_write')
   if (!writer) return data
   return {
@@ -116,6 +121,11 @@ export function useModelConfigurations(getCsrf: () => Promise<Record<string, str
   })
   const enabledPurposes = ref<Purpose[]>([...purposes] as Purpose[])
   const overviewComplete = computed(() => enabledPurposes.value.every(p => overviewState.value[p] === 'ready'))
+  const managedEmbedding = computed(() => {
+    const effective = overview.value.embedding?.effectiveEmbedding
+    return purpose.value === 'embedding' && overviewState.value.embedding === 'ready' && effective?.managed
+      ? effective : null
+  })
   const cardEpoch = { chat: 0, embedding: 0, classification: 0, graph: 0, rerank: 0 }
   const presets = ref<ModelPreset[]>([])
   const batchProgress = ref<BatchProgress | null>(null)
@@ -141,8 +151,7 @@ export function useModelConfigurations(getCsrf: () => Promise<Record<string, str
     return effective?.managed || effective?.status === 'unavailable'
   }
   function ordinaryBindingNotice(p: Purpose) {
-    if (!skipPresetBinding(p)) return ''
-    return overview.value[p]?.effectiveEmbedding?.managed ? '已保存，当前向量模型未变。' : '已保存，向量模型暂不可用。'
+    return overview.value[p]?.effectiveEmbedding?.status === 'unavailable' ? '已保存，向量模型暂不可用。' : ''
   }
 
   function presetKey(ownerId: number) {
@@ -274,7 +283,8 @@ export function useModelConfigurations(getCsrf: () => Promise<Record<string, str
   function modelLabel(model: string) { return registeredOption(model)?.label ?? model }
   function editableTarget(id: number | null) {
     if (purpose.value !== 'embedding') return true
-    return overviewState.value.embedding === 'ready' && (id === null || overview.value.embedding?.profiles.some(p => p.id === id))
+    return !managedEmbedding.value && overviewState.value.embedding === 'ready'
+      && (id === null || overview.value.embedding?.profiles.some(p => p.id === id))
   }
   function copy(profile: Profile) {
     if (busy.value || profile.purpose !== purpose.value || !editableTarget(profile.id)) return
@@ -285,6 +295,7 @@ export function useModelConfigurations(getCsrf: () => Promise<Record<string, str
   async function refresh() {
     const request = ++epoch
     const requestedPurpose = purpose.value
+    if (managedEmbedding.value && !busy.value) notice.value = ''
     const cardRequest = ++cardEpoch[requestedPurpose]
     overviewState.value[requestedPurpose] = 'loading'
     controller?.abort(); const pending = new AbortController(); controller = pending
@@ -303,7 +314,8 @@ export function useModelConfigurations(getCsrf: () => Promise<Record<string, str
       if (cardEpoch[requestedPurpose] === cardRequest) setSnapshot(requestedPurpose, data)
       profiles.value = data.results; bindings.value = data.bindings; availability.value = data.availability
       registeredModels.value = data.registered_models ?? []
-      if (requestedPurpose === 'embedding' && form.value.profile_id !== null && !data.results.some(p => p.id === form.value.profile_id)) {
+      if (requestedPurpose === 'embedding' && (data.effective_embedding?.managed
+        || form.value.profile_id !== null && !data.results.some(p => p.id === form.value.profile_id))) {
         form.value = { endpoint: '', api_key: '', model: '', profile_id: null }
         models.value = []
       }
@@ -328,6 +340,24 @@ export function useModelConfigurations(getCsrf: () => Promise<Record<string, str
       headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
     if (request !== epoch) throw new Error('操作已取消。')
     if (response.status === 401) { callbacks.identityExpired?.(); throw new Error('登录已失效，请重新登录。') }
+    if (response.status === 409 && purpose.value === 'embedding') {
+      let conflict: unknown
+      try { conflict = await response.json() } catch { /* use the ordinary conflict message */ }
+      if (request === epoch && record(conflict) && (conflict.code === 'embedding_managed' || conflict.code === 'embedding_changed')) {
+        // Reread once. Never replay a stale write or report that it succeeded.
+        await refresh()
+        throw new Error('向量配置已更新。')
+      }
+    }
+    if (!response.ok && url.endsWith('/test/') && managedEmbedding.value) {
+      if (response.status === 403) {
+        ++cardEpoch.embedding
+        overview.value.embedding = null
+        overviewState.value.embedding = 'error'
+        throw new Error('没有模型管理权限。')
+      }
+      throw new Error('向量服务连接失败。')
+    }
     if (!response.ok) throw new Error(response.status === 409 ? '配置已变更或验证未通过，请刷新后重试。'
       : url.endsWith('/test/') ? '连接失败，请检查 API 地址、Key 和服务状态。' : '操作未生效，请确认管理权限、地址和模型能力。')
     const data: unknown = await response.json()
@@ -340,12 +370,22 @@ export function useModelConfigurations(getCsrf: () => Promise<Record<string, str
     models.value = []; form.value.model = registered?.id ?? ''; notice.value = ''
   }
   async function testConnection() {
-    if (busy.value || !editableTarget(form.value.profile_id)) return
+    const current = managedEmbedding.value
+    if (busy.value || (current ? current.status !== 'configured' : !editableTarget(form.value.profile_id))) return
     const request = epoch
     const { endpoint, api_key, profile_id, model } = form.value
     const requestedPurpose = purpose.value
     busy.value = true; error.value = ''; notice.value = ''; models.value = []
     try {
+      if (current) {
+        const result = await post('/api/model-configurations/test/', { purpose: 'embedding', use_current: true }, request)
+        if (request !== epoch || managedEmbedding.value !== current) return
+        if (!record(result) || result.source !== 'current_embedding' || result.label !== current.label) {
+          throw new Error('向量模型已变更，请刷新。')
+        }
+        notice.value = result.demo === true ? '演示模式，未连接实际模型。' : '连接正常。'
+        return
+      }
       const data = await post('/api/model-configurations/test/', {
         endpoint, api_key, ...(profile_id ? { profile_id } : {}),
         ...(requestedPurpose === 'embedding' ? { purpose: requestedPurpose, ...(model ? { model } : {}) } : {}),
@@ -468,6 +508,7 @@ export function useModelConfigurations(getCsrf: () => Promise<Record<string, str
           }
           progress.succeeded.push(modelName)
         } catch (failure) {
+          if (request !== epoch) return null
           progress.failed.push({
             model: modelName,
             message: failure instanceof Error ? failure.message : '验证失败',
@@ -554,6 +595,6 @@ export function useModelConfigurations(getCsrf: () => Promise<Record<string, str
   return { purpose, profiles, bindings, availability, models, modelOptions, busy, error, notice, form,
     overview, overviewState, overviewComplete, enabledPurposes, presets, batchProgress,
     refresh, save, testConnection, copy, clear, changePurpose, credentialsChanged, operate,
-    isOpen, isCurrent, isRegistered, modelLabel, modelCard, skipPresetBinding,
+    isOpen, isCurrent, isRegistered, modelLabel, modelCard, skipPresetBinding, managedEmbedding,
     loadPresets, saveCurrentPreset, renamePreset, deletePreset, loadAllPurposesOverview, applyBatchSelection, applyPreset }
 }

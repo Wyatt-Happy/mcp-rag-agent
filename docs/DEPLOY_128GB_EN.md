@@ -182,7 +182,9 @@ Open **管理 → 模型管理** (Administration → Models). Choose a purpose, 
 | Classification 分类 | `http://chat:8080` | `workspace-chat` | Reuse chat or choose a dedicated service |
 | Graph extraction 图谱 | `http://chat:8080` | `workspace-chat` | Activate only after approving this service to process document contents |
 
-**Check the embedding writer.** The embedding card identifies the model used to write new indexes. Registering a model alone leaves the card unconfigured. With a server-managed writer, changing the ordinary binding or applying a preset leaves the writer unchanged. If the card reports it as unavailable, check the deployment's writer settings and verification status. Existing indexes retain their respective retrieval bindings.
+**Check the embedding writer.** After activation, look for the green **当前启用** (active) badge in the saved models list. Registration alone does not activate a model. Existing indexes retain their respective retrieval bindings.
+
+With a separate server-managed writer, the page hides old reader configurations and makes the address and key fields read-only. Click **测试连通性** (test connection) to send a query embedding request and a document embedding request to the current writer. Both use fixed sample text. This check leaves your files and configuration untouched. If the configuration changes during the check, review the refreshed model before trying again. The frontend demo only simulates the check.
 
 For an existing provider use a URL reachable from the containers. Within each container, `127.0.0.1` refers to that container. Chat requires a compatible catalog and streaming API. Embedding and reranking endpoints must support their respective inference tasks. Enter API keys only in the administrative UI and keep them out of Git.
 

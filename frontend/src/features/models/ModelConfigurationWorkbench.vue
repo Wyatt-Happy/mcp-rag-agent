@@ -31,8 +31,11 @@ const allPurposes = computed(() => purposeLabels.filter(item => work.enabledPurp
   }))
 const embedding = computed(() => purpose.value === 'embedding' && overviewState.value.embedding === 'ready'
   ? overview.value.embedding?.effectiveEmbedding : undefined)
-const separateBinding = computed(() => embedding.value?.managed || embedding.value?.status === 'unavailable')
-const selectedLabel = computed(() => form.value.model ? work.modelLabel(form.value.model) : embedding.value?.label)
+const { managedEmbedding } = work
+const selectedLabel = computed(() => managedEmbedding.value?.label
+  ?? (form.value.model ? work.modelLabel(form.value.model) : embedding.value?.label))
+const profileCount = computed(() => managedEmbedding.value
+  ? Number(managedEmbedding.value.status === 'configured') : profiles.value.length)
 
 const purposeNote: Record<ModelPurpose, string> = {
   chat: '填写 API 地址与 Key，点击「获取并选择模型」弹出列表批量勾选；选中的都会验证开放并出现在聊天模型菜单中。',
@@ -51,9 +54,10 @@ const presetName = ref('')
 const renamingId = ref<string | null>(null)
 const renamingName = ref('')
 const showLegacySelect = ref(false)
-watch([purpose, () => props.ownerId], () => { showLegacySelect.value = false; catalogOpen.value = false })
+watch([purpose, () => props.ownerId, managedEmbedding], () => { showLegacySelect.value = false; catalogOpen.value = false })
 
 const sortedProfiles = computed(() => {
+  if (managedEmbedding.value) return []
   return [...profiles.value].sort((a, b) => {
     const score = (id: number) => work.isCurrent(id) ? 0 : (purpose.value === 'chat' && work.isOpen(id) ? 1 : 2)
     return score(a.id) - score(b.id)
@@ -65,6 +69,7 @@ function hostOf(url: string) {
 }
 
 async function fetchAndOpenCatalog() {
+  if (managedEmbedding.value) return work.testConnection()
   if (busy.value || !form.value.endpoint.trim()) return
   const beforeModels = models.value
   await work.testConnection()
@@ -231,10 +236,12 @@ onUnmounted(() => {
             <fieldset :disabled="busy || overviewState[purpose] !== 'ready'">
               <div class="model-field-grid">
                 <label>API 地址
-                  <input v-model="form.endpoint" type="url" placeholder="https://api.example.com/v1" required maxlength="500" @input="work.credentialsChanged">
+                  <input v-if="managedEmbedding" type="url" readonly :placeholder="managedEmbedding.label ? '已配置' : '暂不可用'">
+                  <input v-else v-model="form.endpoint" type="url" placeholder="https://api.example.com/v1" required maxlength="500" @input="work.credentialsChanged">
                 </label>
                 <label>API Key
-                  <input v-model="form.api_key" type="password" autocomplete="new-password" maxlength="4096"
+                  <input v-if="managedEmbedding" type="password" readonly autocomplete="off" placeholder="••••••••">
+                  <input v-else v-model="form.api_key" type="password" autocomplete="new-password" maxlength="4096"
                     :placeholder="form.profile_id ? '地址未变时留空保留已保存的 Key' : '服务无需认证时可留空'"
                     @input="work.credentialsChanged">
                 </label>
@@ -242,19 +249,20 @@ onUnmounted(() => {
 
               <div class="model-fetch-bar">
                 <div class="model-fetch-status">
-                  <span v-if="models.length" class="ws-badge green">已获取 {{ models.length }} 个模型</span>
+                  <span v-if="managedEmbedding?.status === 'unavailable'" class="muted">暂不可用</span>
+                  <span v-else-if="models.length" class="ws-badge green">已获取 {{ models.length }} 个模型</span>
                   <span v-else-if="selectedLabel" class="muted">已选模型 <strong>{{ selectedLabel }}</strong></span>
                   <span v-else class="muted">填好地址与 Key 后一键获取模型列表</span>
                 </div>
                 <div class="model-actions">
-                  <button v-if="models.length" type="button" class="secondary" @click="catalogOpen = true">打开模型勾选弹窗</button>
-                  <button type="button" class="primary" :disabled="!form.endpoint.trim()" @click="fetchAndOpenCatalog">
-                    {{ work.isRegistered(form.model) ? '测试连通性' : '获取并选择模型' }}
+                  <button v-if="!managedEmbedding && models.length" type="button" class="secondary" @click="catalogOpen = true">打开模型勾选弹窗</button>
+                  <button type="button" class="primary" :disabled="managedEmbedding ? !managedEmbedding.label : !form.endpoint.trim()" @click="fetchAndOpenCatalog">
+                    {{ managedEmbedding || work.isRegistered(form.model) ? '测试连通性' : '获取并选择模型' }}
                   </button>
                 </div>
               </div>
 
-              <details class="model-quick-manual" :open="showLegacySelect" @toggle="showLegacySelect = ($event.target as HTMLDetailsElement).open">
+              <details v-if="!managedEmbedding" class="model-quick-manual" :open="showLegacySelect" @toggle="showLegacySelect = ($event.target as HTMLDetailsElement).open">
                 <summary>单模型快速切换 / 已登记模型</summary>
                 <div class="model-quick-body">
                   <label>模型
@@ -266,7 +274,7 @@ onUnmounted(() => {
                   </label>
                   <div class="model-actions">
                     <button v-if="purpose === 'chat'" type="button" :disabled="!models.includes(form.model)" @click="work.save('open')">验证并开放</button>
-                    <button class="secondary" type="submit" :disabled="!models.includes(form.model)">{{ separateBinding ? '验证并保存' : purpose === 'chat' ? '验证并设为默认' : '验证并启用' }}</button>
+                    <button class="secondary" type="submit" :disabled="!models.includes(form.model)">{{ purpose === 'chat' ? '验证并设为默认' : '验证并启用' }}</button>
                   </div>
                 </div>
               </details>
@@ -274,17 +282,25 @@ onUnmounted(() => {
           </form>
         </section>
 
-        <section v-if="profiles.length && overviewState[purpose] === 'ready'" class="model-card" aria-labelledby="model-profiles-heading">
+        <section v-if="profileCount && overviewState[purpose] === 'ready'" class="model-card" aria-labelledby="model-profiles-heading">
           <div class="model-card-head">
             <h2 id="model-profiles-heading">{{ purpose === 'chat' ? '已保存与已开放模型' : '已保存的模型' }}</h2>
-            <span class="muted model-count-note">共 {{ profiles.length }} 项</span>
+            <span class="muted model-count-note">共 {{ profileCount }} 项</span>
           </div>
           <ul class="model-profiles" aria-label="已保存的模型">
-            <li v-for="profile in sortedProfiles" :key="profile.id" :class="{ 'is-current': !separateBinding && work.isCurrent(profile.id) }">
+            <li v-if="managedEmbedding?.status === 'configured'" class="is-current">
+              <div class="model-profile-info">
+                <span class="model-profile-name">
+                  <strong>{{ managedEmbedding.label }}</strong>
+                  <small class="ws-badge green">当前启用</small>
+                </span>
+              </div>
+            </li>
+            <li v-for="profile in sortedProfiles" :key="profile.id" :class="{ 'is-current': !work.skipPresetBinding(purpose) && work.isCurrent(profile.id) }">
               <div class="model-profile-info">
                 <span class="model-profile-name">
                   <strong>{{ profile.label }}</strong>
-                  <small v-if="separateBinding" class="ws-badge">{{ work.isCurrent(profile.id) ? '已绑定' : '未绑定' }}</small>
+                  <small v-if="embedding?.status === 'unavailable' && work.isCurrent(profile.id)" class="ws-badge">暂不可用</small>
                   <small v-else class="ws-badge" :class="work.isCurrent(profile.id) ? 'green' : purpose === 'chat' && work.isOpen(profile.id) ? 'blue' : ''">
                     {{ work.isCurrent(profile.id) ? (purpose === 'chat' ? '当前默认' : '当前启用') : purpose === 'chat' && work.isOpen(profile.id) ? '已开放' : '未启用' }}
                   </small>
@@ -294,8 +310,8 @@ onUnmounted(() => {
               <div class="model-actions">
                 <button type="button" class="quiet" :disabled="busy" @click="work.copy(profile)">填入编辑</button>
                 <button v-if="purpose === 'chat' && !work.isOpen(profile.id)" type="button" class="quiet" :disabled="busy" @click="work.operate(profile, 'open')">验证并开放</button>
-                <button v-if="!work.isCurrent(profile.id)" type="button" class="quiet" :disabled="busy" @click="work.operate(profile, 'activate')">{{ separateBinding ? '绑定' : purpose === 'chat' ? '设为默认' : '启用' }}</button>
-                <button v-if="purpose === 'chat' ? work.isOpen(profile.id) || work.isCurrent(profile.id) : work.isCurrent(profile.id)" type="button" class="quiet danger" :disabled="busy" @click="work.operate(profile, 'disable')">{{ separateBinding ? '解绑' : '停用' }}</button>
+                <button v-if="!work.isCurrent(profile.id)" type="button" class="quiet" :disabled="busy" @click="work.operate(profile, 'activate')">{{ purpose === 'chat' ? '设为默认' : '启用' }}</button>
+                <button v-if="purpose === 'chat' ? work.isOpen(profile.id) || work.isCurrent(profile.id) : work.isCurrent(profile.id)" type="button" class="quiet danger" :disabled="busy" @click="work.operate(profile, 'disable')">停用</button>
               </div>
             </li>
           </ul>
@@ -315,7 +331,7 @@ onUnmounted(() => {
       :catalog="models"
       :profiles="profiles"
       :is-open="work.isOpen"
-      :is-current="id => !separateBinding && work.isCurrent(id)"
+      :is-current="id => !work.skipPresetBinding(purpose) && work.isCurrent(id)"
       :busy="busy"
       :progress="batchProgress"
       :model-label="work.modelLabel"

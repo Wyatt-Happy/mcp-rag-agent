@@ -408,6 +408,31 @@ def _is_embedding_write_profile(profile):
             and values.get('quantization') == 'bf16')
 
 
+class ManagedEmbedding(ModelConfigurationChanged):
+    """An ordinary editor cannot change an independently managed index writer."""
+
+
+def require_editable_purpose(purpose):
+    if purpose == 'embedding' and ModelBinding.objects.filter(purpose=EMBEDDING_WRITE_PURPOSE).exists():
+        raise ManagedEmbedding('embedding_managed')
+
+
+def probe_current_embedding(actor):
+    """Check the current writer with synthetic input only. Never activate or save a profile."""
+    from .embeddings import EMBEDDING_PROBE_TEXT, embedding_client_from_configuration
+
+    require_operator(actor)
+    snapshot = embedding_write_snapshot()
+    if snapshot.get('selection_mode') != EMBEDDING_WRITE_PURPOSE:
+        raise ModelConfigurationChanged('model_changed')
+    client = embedding_client_from_configuration(snapshot)
+    for kind in ('query', 'document'):
+        client(EMBEDDING_PROBE_TEXT, input_type=kind)
+        require_operator(actor)
+        assert_configuration_current(snapshot, 'embedding')
+    return snapshot['label']
+
+
 def _registered_embedding_configuration(endpoint, model):
     if not any(model in option['models'] for option in registered_embedding_models()):
         raise ValueError('Unknown registered embedding model')
@@ -422,8 +447,10 @@ def _registered_embedding_configuration(endpoint, model):
 
 @transaction.atomic
 @sensitive_variables('payload', 'api_key', 'encrypted')
-def create_configuration(actor, payload, *, api_key=''):
+def create_configuration(actor, payload, *, api_key='', from_workspace=False):
     operator = require_operator(actor, lock=True)
+    if from_workspace and isinstance(payload, dict):
+        require_editable_purpose(payload.get('purpose'))
     encrypted = b''
     if isinstance(payload, dict) and set(payload) <= {'endpoint', 'model', 'api_key', 'profile_id', 'purpose'}:
         if api_key:
@@ -610,11 +637,13 @@ def _retire_previous(snapshot, next_profile_id, purpose):
 
 
 @sensitive_variables('profile_credentials')
-def activate_configuration(actor, profile_id, expected_revision):
+def activate_configuration(actor, profile_id, expected_revision, *, from_workspace=False):
     require_operator(actor)
     if type(expected_revision) is not int or expected_revision < 0:
         raise ValueError('Invalid binding revision')
     profile = ModelConfiguration.objects.get(pk=profile_id)
+    if from_workspace:
+        require_editable_purpose(profile.purpose)
     if _is_embedding_write_profile(profile):
         raise ValueError('This embedding profile requires the separate write binding')
     revision = ModelBinding.objects.filter(purpose=profile.purpose).values_list('revision', flat=True).first()
@@ -624,6 +653,9 @@ def activate_configuration(actor, profile_id, expected_revision):
     _verify_profile(actor, profile)
     with transaction.atomic():
         operator = require_operator(actor, lock=True)
+        if from_workspace:
+            # A writer may have been enabled while probing the ordinary profile.
+            require_editable_purpose(profile.purpose)
         current_profile = ModelConfiguration.objects.select_for_update().get(pk=profile.pk)
         if (current_profile.purpose != profile.purpose
                 or current_profile.configuration != profile_configuration
@@ -716,11 +748,13 @@ def open_configuration(actor, profile_id, expected_revision):
 
 
 @transaction.atomic
-def disable_configuration(actor, profile_id, expected_revision):
+def disable_configuration(actor, profile_id, expected_revision, *, from_workspace=False):
     operator = require_operator(actor, lock=True)
     if type(expected_revision) is not int or expected_revision < 0:
         raise ValueError('Invalid availability revision')
     profile = ModelConfiguration.objects.get(pk=profile_id)
+    if from_workspace:
+        require_editable_purpose(profile.purpose)
     if profile.purpose not in ACTIVE_PURPOSES:
         raise ValueError('Invalid model purpose')
     binding = ModelBinding.objects.select_for_update().filter(purpose=profile.purpose).first()

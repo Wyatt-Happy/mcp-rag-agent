@@ -152,6 +152,7 @@ export function installDemoMode(): boolean {
     }
 
     // Knowledge Bases & Models
+    const demoWriterLabel = 'Demo · Vector'
     if (path === '/api/knowledge-bases/') return jsonResponse({ results: DEMO_LIBRARIES })
     if (path === '/api/model-configurations/available/') {
       return jsonResponse({ results: DEMO_MODELS, default_profile_id: DEMO_MODELS[0]!.id })
@@ -161,20 +162,27 @@ export function installDemoMode(): boolean {
       const purpose = parsed.searchParams.get('purpose') ?? 'chat'
       const activation_purposes = ['chat', 'embedding', 'classification', 'graph', 'rerank']
       if (!activation_purposes.includes(purpose)) return jsonResponse({ detail: 'Unknown purpose' }, 400)
+      if (purpose === 'embedding') {
+        return jsonResponse({
+          purpose, activation_purposes, results: [], bindings: [], availability: [], registered_models: [],
+          effective_embedding: { status: 'configured', managed: true, label: demoWriterLabel },
+        })
+      }
       const entries = purpose === 'chat' ? DEMO_MODELS : [
         { id: 200 + activation_purposes.indexOf(purpose), label: 'Demo · ' + purpose, model: 'demo-' + purpose },
       ]
       return jsonResponse({
         purpose, activation_purposes,
-        ...(purpose === 'embedding' ? {
-          effective_embedding: { status: 'configured', managed: true, label: 'Demo · Vector' },
-        } : {}),
         results: entries.map(({ id, model, label }) => ({ id, model, label, purpose, endpoint: 'https://demo.example.test/v1' })),
         bindings: [{ purpose, profile_id: entries[0]!.id, revision: 1 }],
         availability: purpose === 'chat'
           ? DEMO_MODELS.map(({ id, revision }) => ({ profile_id: id, revision, is_open: true, verified_at: null }))
           : [],
       })
+    }
+    if (path === '/api/model-configurations/test/' && method === 'POST'
+      && body?.purpose === 'embedding' && body.use_current === true && Object.keys(body).length === 2) {
+      return jsonResponse({ source: 'current_embedding', label: demoWriterLabel, demo: true })
     }
     if (path.startsWith('/api/model-configurations/')) return jsonResponse({ detail: 'Demo is read-only' }, 403)
 
@@ -440,6 +448,14 @@ export function installDemoMode(): boolean {
 
     // Generic safe defaults for auxiliary panels in demo mode
     if (path === '/api/health/') return jsonResponse({ status: 'ok', mode: 'demo' })
+    if (path === '/api/management/readiness/') {
+      if (method !== 'GET') return jsonResponse({ detail: 'Demo is read-only' }, 403)
+      return jsonResponse({
+        configuration_complete: true, business_ready: false,
+        checks: [{ code: 'embedding_model', configured: true, message: `演示向量模型 ${demoWriterLabel}，未连接实际服务。` }],
+        message: '仅展示模拟配置，未执行实际部署检查。',
+      })
+    }
     if (path === '/api/management/web-search/') {
       if (method !== 'GET') return jsonResponse({ detail: 'Demo is read-only' }, 403)
       return jsonResponse({ enabled: false, configured: false, revision: 0, updated_at: null })
