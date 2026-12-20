@@ -196,3 +196,4 @@ CPU 和 GPU 共享一池内存。12 月 12 日的一次 Linux 采样显示系统
 [前端开发](frontend/README.md) · [后端与 SDK](backend/README.md) · [单机部署](docs/DEPLOY_128GB.md) · [English](README_EN.md)
 
 项目采用 [Apache License 2.0](LICENSE)。第三方组件保留各自许可，参见 [PAI 切块组件来源](backend/ingestion/pai_chunking/PROVENANCE.md)。模型权重及其许可由使用者自行选择。
+https://linux.do/
