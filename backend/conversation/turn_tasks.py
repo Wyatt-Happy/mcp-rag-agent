@@ -102,6 +102,11 @@ def fail_running(run):
     run.save(update_fields=['last_event_sequence'])
 
 
+def answer_reservation_estimate(reserved, task_count):
+    """Preserve prior settlement costs, independently of actual provider output."""
+    return min(4096, reserved // task_count)
+
+
 def dispatched_budget(run):
     if run.task_kind == 'compare':
         return run.token_budget
@@ -112,8 +117,7 @@ def dispatched_budget(run):
     if any(type(amount) is not int or amount <= 0 or type(recovery) is not bool
            for amount, recovery in amounts):
         raise ValueError('Invalid dispatched model budget')
-    # Routing is one bounded call at most. Charge the configured estimate for
-    # provider-length prose, or the dispatch ceiling for bounded calls.
+    # New calls send only a reservation estimate. Older receipts used max_tokens.
     ordinary = bounds['route_token_budget'] + sum(amount for amount, recovery in amounts if not recovery)
     if ordinary > run.token_budget:
         raise ValueError('Dispatched model budget exceeded reservation')

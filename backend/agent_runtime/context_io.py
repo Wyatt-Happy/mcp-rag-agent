@@ -14,6 +14,7 @@ from .auth import Resource, _identifier
 from .catalog import _json_object
 from .feedback import PUBLIC_STAGES
 from .integrations import _synchronous
+from .turn import HISTORY_INPUT_CHARS
 
 if TYPE_CHECKING:
     from .runtime import _Execution
@@ -227,7 +228,7 @@ class Memory(_Bound):
         run._require("memory", "history", "read")
         if run.history is None:
             history = run.app._history() if run.app._history else None
-            if type(history) is not str or len(history) > 32_768:
+            if type(history) is not str or len(history) > HISTORY_INPUT_CHARS:
                 raise PermissionError("History unavailable")
             run.history = history
         run.check()
@@ -238,10 +239,10 @@ class Memory(_Bound):
         return result
 
 
-def _object(data: object) -> dict[str, Any]:
-    result = _json_object(data, _MAX_JSON)
+def _object(data: object, *, limit: int | None = _MAX_JSON) -> dict[str, Any]:
+    result = _json_object(data, limit)
     if result is None:
-        raise ValueError("Expected a bounded JSON object")
+        raise ValueError("Invalid JSON object")
     return result
 
 
@@ -309,4 +310,4 @@ class Progress(Trace):
 class Output(_Bound):
     async def json(self, data: dict[str, Any]) -> str:
         await self._check()
-        return json.dumps(_object(data), ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        return json.dumps(_object(data, limit=None), ensure_ascii=False, allow_nan=False, separators=(",", ":"))

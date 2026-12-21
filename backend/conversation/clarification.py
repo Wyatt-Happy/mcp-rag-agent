@@ -76,7 +76,7 @@ def _validate_question(value):
     if (not isinstance(value, dict) or set(value) != {
             'kind', 'question', 'options', 'selection_min', 'selection_max'}
             or value['kind'] not in ConversationClarification.Kind.values
-            or not isinstance(value['question'], str) or not 1 <= len(value['question'].strip()) <= 2000
+            or not isinstance(value['question'], str) or not value['question'].strip()
             or not isinstance(value['options'], list) or len(value['options']) > 20
             or type(value['selection_min']) is not int or type(value['selection_max']) is not int):
         raise ValueError('Invalid clarification question')

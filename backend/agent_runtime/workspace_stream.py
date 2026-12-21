@@ -82,8 +82,8 @@ class ModelStream:
             return self._parts.poll(timeout=timeout)
         return next(self._parts)
 
-    def collect_reply(self, limit: int, *, control_interval: float | None = None) -> Generator[object, None, str]:
-        """Control plans count characters. Comparisons check each fragment and count UTF-8 bytes."""
+    def collect_reply(self, limit: int | None = None, *, control_interval: float | None = None) -> Generator[object, None, str]:
+        """Collect until the provider stops, unless the caller explicitly supplies a bound."""
         reply: list[str] = []
         size = 0
         self.authorize()
@@ -122,7 +122,7 @@ class ModelStream:
                 if not isinstance(part, str):
                     raise InvalidReply('invalid_model_response')
                 size += len(part) if control_interval is not None else len(part.encode('utf-8'))
-                if size > limit:
+                if limit is not None and size > limit:
                     raise InvalidReply('invalid_model_response')
                 reply.append(part)
         finally:

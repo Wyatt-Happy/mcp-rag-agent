@@ -11,7 +11,9 @@ import socket
 import ssl
 import urllib.error
 import urllib.request
+from contextlib import closing
 from dataclasses import dataclass
+from itertools import chain
 from queue import Empty, Queue
 from threading import BoundedSemaphore, Event, Lock, Thread
 from time import monotonic
@@ -22,7 +24,6 @@ from django.conf import settings
 
 MAX_RESPONSE_BYTES = 1024 * 1024
 MAX_STREAM_LINE_BYTES = 64 * 1024
-MAX_GENERATION_STREAM_BYTES = 16 * MAX_RESPONSE_BYTES
 MAX_HEALTH_RESPONSE_BYTES = 64 * 1024
 _PRIVATE_HOST_SUFFIXES = ('.internal', '.intranet', '.lan', '.local', '.svc', '.cluster.local')
 _MODEL_DNS_SLOTS = BoundedSemaphore(4)
@@ -85,7 +86,8 @@ def _public_model_peer_address(host):
 
 
 def _check_connection_execution(expires, cancelled):
-    if monotonic() >= expires or cancelled is not None and cancelled.is_set():
+    if ((expires is not None and monotonic() >= expires)
+            or (cancelled is not None and cancelled.is_set())):
         raise OSError('model_upstream_unavailable') from None
 
 
@@ -244,27 +246,25 @@ def _private_model_opener():
 
 
 class ModelClient(Protocol):
-    def generate(self, prompt: str, *, max_tokens: int) -> str: ...
+    def generate(self, prompt: str, *, max_tokens: int | None) -> str: ...
 
 
 class StreamingModelClient(ModelClient, Protocol):
-    def stream(self, prompt: str, *, max_tokens: int) -> Iterator[str]: ...
+    def stream(self, prompt: str, *, max_tokens: int | None) -> Iterator[str]: ...
 
 
 @dataclass(frozen=True)
 class GenerationRequest:
     prompt: str
-    max_tokens: int | None = 512
+    max_tokens: int | None = None
     enable_thinking: bool = False
     json_schema: dict | None = None
 
     def __post_init__(self):
-        limit = 16_384 if self.enable_thinking is True else 4096
-        native_length = self.enable_thinking is True and self.max_tokens is None
         if (not isinstance(self.prompt, str) or not self.prompt.strip()
                 or type(self.enable_thinking) is not bool
                 or self.json_schema is not None and not isinstance(self.json_schema, dict)
-                or not native_length and (type(self.max_tokens) is not int or not 0 < self.max_tokens <= limit)):
+                or self.max_tokens is not None and (type(self.max_tokens) is not int or self.max_tokens <= 0)):
             raise ValueError('Invalid generation request')
 
 
@@ -275,7 +275,18 @@ class ModelStreamChunk:
 
 
 def _model_text(*values):
-    return next((value for value in values if isinstance(value, str) and value), '')
+    for value in values:
+        if value is None or value == '':
+            continue
+        if not isinstance(value, str):
+            raise RuntimeError('model_invalid_response')
+        try:
+            # JSON can still contain an isolated surrogate through a \u escape.
+            value.encode('utf-8')
+        except UnicodeEncodeError:
+            raise RuntimeError('model_invalid_response') from None
+        return value
+    return ''
 
 
 class _ThinkTagSplitter:
@@ -320,6 +331,12 @@ class _ThinkTagSplitter:
             self.pending = ''
 
 
+def _visible_content(text):
+    splitter = _ThinkTagSplitter()
+    return ''.join(part.text for part in chain(splitter.feed(text), splitter.finish())
+                   if part.kind == 'content')
+
+
 class _StreamSocketReader(io.RawIOBase):
     """Check cancellation inside RawIO, before a timeout poisons BufferedReader."""
 
@@ -337,7 +354,7 @@ class _StreamSocketReader(io.RawIOBase):
         return True
 
     def readinto(self, buffer):
-        expires = monotonic() + self.timeout
+        expires = None if self.timeout is None else monotonic() + self.timeout
         while True:
             _check_connection_execution(expires, self.cancelled)
             try:
@@ -363,7 +380,9 @@ class _StreamResponseSocket:
     def makefile(self, mode):
         if mode != 'rb':
             raise ValueError('model_upstream_unavailable')
-        self.stream_socket.settimeout(min(0.1, self.timeout))
+        # The short socket timeout wakes the cancellation check, including
+        # while waiting for the first response header. It does not end generation.
+        self.stream_socket.settimeout(0.1 if self.timeout is None else min(0.1, self.timeout))
         return io.BufferedReader(_StreamSocketReader(
             self.stream_socket, self.timeout, self.cancelled))
 
@@ -379,7 +398,8 @@ def _stream_error(code, *, retryable, requires_progress=False):
 class _StreamTransport:
     """Own the socket even while headers/body are blocked, so close wakes I/O."""
 
-    def __init__(self):
+    def __init__(self, *, native_generation=False):
+        self.native_generation = native_generation
         self.closed = Event()
         self.lock = Lock()
         self.connection = None
@@ -395,7 +415,8 @@ class _StreamTransport:
         connection = connection_type(parsed.hostname, parsed.port, timeout=connect_timeout)
         connection.cancelled = self.closed
         if response_socket is None:
-            response_socket = lambda sock: _StreamResponseSocket(sock, timeout, self.closed)
+            read_timeout = None if self.native_generation else timeout
+            response_socket = lambda sock: _StreamResponseSocket(sock, read_timeout, self.closed)
         connection.response_class = lambda sock, **options: http.client.HTTPResponse(
             response_socket(sock), **options)
         with self.lock:
@@ -444,7 +465,7 @@ class _HTTPModelStream:
     """Demand-driven reader: poll permits auth checks during a silent upstream."""
 
     def __init__(self, client, request, *, parts_factory=None):
-        self.transport = _StreamTransport()
+        self.transport = _StreamTransport(native_generation=request.max_tokens is None)
         self.parts = (parts_factory or client._stream_parts)(request, self.transport)
         self.results = Queue(maxsize=1)
         self.demand = Event()
@@ -598,7 +619,7 @@ class HTTPModelClient(_PrivateModelEndpoint):
         body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
         headers = {'Content-Type': 'application/json',
                    **({'Authorization': 'Bearer ' + self.token} if self.token else {})}
-        if stream:
+        if stream or transport is not None:
             return transport.open(url, body, headers, self.timeout)
         request = urllib.request.Request(url, data=body, headers=headers, method='POST')
         try:
@@ -609,6 +630,22 @@ class HTTPModelClient(_PrivateModelEndpoint):
         except (urllib.error.URLError, TimeoutError, OSError) as error:
             if isinstance(error, urllib.error.HTTPError):
                 error.close()
+            raise RuntimeError('model_upstream_unavailable') from error
+
+    def _read_generation(self, payload, *, max_tokens, chat=False):
+        """Use the same protected connection and read policy for non-stream JSON."""
+        try:
+            if max_tokens is None:
+                # urllib applies its connect timeout to headers and body as well.
+                with closing(_StreamTransport(native_generation=True)) as transport:
+                    with self._request(payload, transport=transport, chat=chat) as response:
+                        return response.read()
+            with self._request(payload, chat=chat) as response:
+                raw = response.read(MAX_RESPONSE_BYTES + 1)
+                if len(raw) > MAX_RESPONSE_BYTES:
+                    raise RuntimeError('model_response_too_large')
+                return raw
+        except (http.client.HTTPException, urllib.error.URLError, OSError) as error:
             raise RuntimeError('model_upstream_unavailable') from error
 
     def check_ready(self):
@@ -672,33 +709,25 @@ class HTTPModelClient(_PrivateModelEndpoint):
                 payload['response_format'] = {'type': 'json_schema', 'json_schema': {
                     'name': 'mra_plan', 'schema': json_schema, 'strict': True}}
             return payload
-        payload = {'model': self.model, 'prompt': prompt,
+        payload = {'model': self.model, 'prompt': prompt, 'think': enable_thinking,
                    **({'options': {'num_predict': max_tokens}} if max_tokens is not None else {}), 'stream': stream}
         if json_schema is not None:
             payload['format'] = json_schema
             payload.setdefault('options', {})['temperature'] = 0
-        if enable_thinking:
-            payload['think'] = True
         return payload
 
-    def generate(self, prompt: str, *, max_tokens: int) -> str:
+    def generate(self, prompt: str, *, max_tokens: int | None = None,
+                 enable_thinking: bool = False, json_schema: dict | None = None) -> str:
         from operations.resource_pressure import require_resource_capacity
         require_resource_capacity('generate')
-        request = GenerationRequest(prompt, max_tokens)
-        with self._request(self._payload(request.prompt, request.max_tokens, False)) as response:
-            try:
-                raw = response.read(MAX_RESPONSE_BYTES + 1)
-                if len(raw) > MAX_RESPONSE_BYTES:
-                    raise RuntimeError('model_response_too_large')
-                body = json.loads(raw.decode('utf-8'))
-            except (urllib.error.URLError, TimeoutError, OSError) as error:
-                # The connection can be accepted successfully and still fail
-                # while the body is being read (worker restart, proxy reset,
-                # or a socket timeout).  Keep the model boundary's error
-                # contract stable and avoid leaking transport details.
-                raise RuntimeError('model_upstream_unavailable') from error
-            except (ValueError, UnicodeDecodeError) as error:
-                raise RuntimeError('model_invalid_response') from error
+        request = GenerationRequest(prompt, max_tokens, enable_thinking, json_schema)
+        payload = self._payload(request.prompt, request.max_tokens, False,
+                                enable_thinking=request.enable_thinking, json_schema=request.json_schema)
+        raw = self._read_generation(payload, max_tokens=request.max_tokens)
+        try:
+            body = json.loads(raw.decode('utf-8'))
+        except (ValueError, RecursionError) as error:
+            raise RuntimeError('model_invalid_response') from error
         if not isinstance(body, dict) or 'error' in body:
             raise RuntimeError('model_invalid_response')
         try:
@@ -711,19 +740,23 @@ class HTTPModelClient(_PrivateModelEndpoint):
                     raise RuntimeError('model_incomplete_response')
                 _require_text_completion(body.get('done_reason'))
                 value = body.get('response')
-        except (AttributeError, TypeError, IndexError) as error:
+        except (AttributeError, TypeError, IndexError, KeyError) as error:
             raise RuntimeError('model_invalid_response') from error
-        if not isinstance(value, str):
+        if value is None:
             raise RuntimeError('model_invalid_response')
+        value = _model_text(value)
+        if request.enable_thinking or request.json_schema is not None:
+            return _visible_content(value)
         return value
 
-    def stream(self, prompt: str, *, max_tokens: int, json_schema: dict | None = None):
-        return _HTTPModelStream(self, GenerationRequest(prompt, max_tokens, json_schema=json_schema))
+    def stream(self, prompt: str, *, max_tokens: int | None = None,
+               enable_thinking: bool = False, json_schema: dict | None = None):
+        return _HTTPModelStream(self, GenerationRequest(prompt, max_tokens, enable_thinking, json_schema))
 
-    def stream_events(self, prompt: str, *, max_tokens: int | None,
-                      enable_thinking: bool = False) -> _HTTPModelStream:
+    def stream_events(self, prompt: str, *, max_tokens: int | None = None,
+                      enable_thinking: bool = False, json_schema: dict | None = None) -> _HTTPModelStream:
         return _HTTPModelStream(
-            self, GenerationRequest(prompt, max_tokens, enable_thinking=enable_thinking),
+            self, GenerationRequest(prompt, max_tokens, enable_thinking, json_schema),
             parts_factory=lambda request, transport: self._stream_parts(
                 request, transport, typed=True),
         )
@@ -731,11 +764,18 @@ class HTTPModelClient(_PrivateModelEndpoint):
     def _stream_parts(self, request, transport, *, typed=False):
         from operations.resource_pressure import require_resource_capacity
         require_resource_capacity('generate')
-        splitter = _ThinkTagSplitter() if request.enable_thinking else None
-        options = {'enable_thinking': True} if request.enable_thinking else {}
-        if request.json_schema is not None:
-            options['json_schema'] = request.json_schema
-        payload = self._payload(request.prompt, request.max_tokens, True, **options)
+        # Keep explicitly tagged thoughts out of structured control results even
+        # when an upstream template ignores the request to disable thinking.
+        splitter = _ThinkTagSplitter() if request.enable_thinking or request.json_schema is not None else None
+        show_reasoning = typed and request.enable_thinking
+
+        def project(parts):
+            for part in parts:
+                if part.kind == 'content' or show_reasoning:
+                    yield part if typed else part.text
+
+        payload = self._payload(request.prompt, request.max_tokens, True,
+                                enable_thinking=request.enable_thinking, json_schema=request.json_schema)
         try:
             response = self._request(payload, stream=True, transport=transport)
         except RuntimeError as error:
@@ -744,23 +784,18 @@ class HTTPModelClient(_PrivateModelEndpoint):
                 error.json_schema_rejected = True
             raise
         completed = False
-        provider_default = request.max_tokens is None
-        continuation = typed and provider_default
-        # Provider-default replies can emit thousands of small SSE frames. Keep a
-        # separate wire limit so repeated JSON fields cannot consume the text limit.
-        wire_limit = MAX_GENERATION_STREAM_BYTES if provider_default else MAX_RESPONSE_BYTES
-        wire_bytes = text_bytes = 0
+        continuation = typed and request.max_tokens is None
+        wire_bytes = 0
+        line_size = -1 if request.max_tokens is None else MAX_STREAM_LINE_BYTES + 1
         try:
             while True:
-                line = response.readline(MAX_STREAM_LINE_BYTES + 1)
+                line = response.readline(line_size)
                 if not line:
                     break
-                wire_bytes += len(line)
-                if len(line) > MAX_STREAM_LINE_BYTES:
-                    raise RuntimeError('model_response_too_large')
-                if wire_bytes > wire_limit:
-                    raise _stream_error('model_response_too_large', retryable=continuation,
-                                        requires_progress=continuation)
+                if request.max_tokens is not None:
+                    wire_bytes += len(line)
+                    if wire_bytes > MAX_RESPONSE_BYTES or len(line) > MAX_STREAM_LINE_BYTES:
+                        raise RuntimeError('model_response_too_large')
                 line = line.decode('utf-8').strip()
                 if not line:
                     continue
@@ -775,7 +810,7 @@ class HTTPModelClient(_PrivateModelEndpoint):
                         break
                 try:
                     body = json.loads(line)
-                except ValueError as error:
+                except (ValueError, RecursionError) as error:
                     raise RuntimeError('model_invalid_response') from error
                 if not isinstance(body, dict) or 'error' in body:
                     raise RuntimeError('model_invalid_response')
@@ -785,11 +820,11 @@ class HTTPModelClient(_PrivateModelEndpoint):
                         choice = (body.get('choices') or [{}])[0]
                         _require_text_completion(choice.get('finish_reason'), continuation=continuation)
                         delta = choice.get('delta') or {}
-                        value = delta.get('content')
-                        if splitter:
+                        value = _model_text(delta.get('content'))
+                        if show_reasoning:
                             reasoning = _model_text(delta.get('reasoning_content'),
                                                     delta.get('reasoning'))
-                    except (AttributeError, TypeError, IndexError) as error:
+                    except (AttributeError, TypeError, IndexError, KeyError) as error:
                         raise RuntimeError('model_invalid_response') from error
                 else:
                     _require_text_completion(body.get('done_reason'), continuation=continuation)
@@ -798,20 +833,16 @@ class HTTPModelClient(_PrivateModelEndpoint):
                         message = body.get('message')
                         if not isinstance(message, dict):
                             message = {}
-                        reasoning = _model_text(message.get('thinking'), body.get('thinking'))
+                        if show_reasoning:
+                            reasoning = _model_text(message.get('thinking'), body.get('thinking'))
                         value = _model_text(message.get('content'), value)
-                if provider_default:
-                    text_bytes += len(reasoning.encode('utf-8'))
-                    if isinstance(value, str):
-                        text_bytes += len(value.encode('utf-8'))
-                    if text_bytes > MAX_RESPONSE_BYTES:
-                        raise _stream_error('model_response_too_large', retryable=continuation,
-                                            requires_progress=continuation)
-                if reasoning:
+                    else:
+                        value = _model_text(value)
+                if show_reasoning and reasoning:
                     yield ModelStreamChunk('reasoning', reasoning)
-                if isinstance(value, str) and value:
+                if value:
                     if splitter:
-                        yield from splitter.feed(value)
+                        yield from project(splitter.feed(value))
                     else:
                         yield ModelStreamChunk('content', value) if typed else value
                 if self.provider == 'ollama' and body.get('done') is True:
@@ -820,7 +851,7 @@ class HTTPModelClient(_PrivateModelEndpoint):
             if not completed:
                 raise _stream_error('model_incomplete_response', retryable=not transport.closed.is_set())
             if splitter:
-                yield from splitter.finish()
+                yield from project(splitter.finish())
         except (UnicodeDecodeError, http.client.HTTPException, OSError) as error:
             raise _stream_error('model_upstream_unavailable', retryable=(
                 not transport.closed.is_set() and not isinstance(error, UnicodeDecodeError))) from error
@@ -854,12 +885,25 @@ def default_client():
         return None
 
 
+def _generation_options(method, request, *, typed=False):
+    # Resolve optional arguments before dispatch. Retrying on TypeError could
+    # send the same request twice to a provider or a legacy adapter.
+    from inspect import signature
+    options = {'enable_thinking': request.enable_thinking} if typed else {}
+    if request.json_schema is not None or (request.enable_thinking and not typed):
+        parameters = signature(method).parameters
+        if request.enable_thinking and 'enable_thinking' in parameters:
+            options['enable_thinking'] = True
+        if request.json_schema is not None and 'json_schema' in parameters:
+            options['json_schema'] = request.json_schema
+    return options
+
+
 def generate(client: ModelClient, request: GenerationRequest) -> str:
     if client is None or not hasattr(client, 'generate'):
         raise RuntimeError('Model client is unavailable')
-    if request.max_tokens is None:
-        raise ValueError('Provider-default length requires a native typed stream')
-    result = client.generate(request.prompt, max_tokens=request.max_tokens)
+    options = _generation_options(client.generate, request) if isinstance(client, HTTPModelClient) else {}
+    result = client.generate(request.prompt, max_tokens=request.max_tokens, **options)
     if not isinstance(result, str):
         raise RuntimeError('Model returned invalid text')
     return result
@@ -868,16 +912,9 @@ def generate(client: ModelClient, request: GenerationRequest) -> str:
 def stream_generate(client: ModelClient, request: GenerationRequest):
     if client is None:
         raise RuntimeError('Model client is unavailable')
-    if request.max_tokens is None:
-        raise ValueError('Provider-default length requires a native typed stream')
     if isinstance(client, HTTPModelClient):
-        if request.json_schema is not None:
-            # Older adapters implement the two-argument stream contract. Resolve
-            # capability before calling them so a TypeError never causes a resend.
-            from inspect import signature
-            if 'json_schema' in signature(client.stream).parameters:
-                return client.stream(request.prompt, max_tokens=request.max_tokens, json_schema=request.json_schema)
-        return client.stream(request.prompt, max_tokens=request.max_tokens)
+        return client.stream(request.prompt, max_tokens=request.max_tokens,
+                             **_generation_options(client.stream, request))
 
     def validated_parts():
         if not hasattr(client, 'stream'):
@@ -899,7 +936,7 @@ def stream_generate(client: ModelClient, request: GenerationRequest):
 def stream_generate_events(client: ModelClient, request: GenerationRequest):
     if isinstance(client, HTTPModelClient):
         return client.stream_events(request.prompt, max_tokens=request.max_tokens,
-                                    enable_thinking=request.enable_thinking)
+                                    **_generation_options(client.stream_events, request, typed=True))
     parts = stream_generate(client, request)
 
     def content_parts():

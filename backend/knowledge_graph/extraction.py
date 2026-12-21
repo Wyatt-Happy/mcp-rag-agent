@@ -8,7 +8,7 @@ from datetime import timedelta
 from time import monotonic
 
 from django.conf import settings
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 
@@ -24,8 +24,6 @@ from .workers import BatchWorkers
 
 logger = logging.getLogger(__name__)
 
-# Room for a reasoning model's thinking plus the JSON answer of one batch.
-MAX_OUTPUT_TOKENS = 12288
 # Seconds to wait before re-asking after an upstream failure of one batch.
 UPSTREAM_RETRY_DELAYS = (2, 6)
 BATCH_REPLY_ERRORS = frozenset({'model_invalid_response', 'model_incomplete_response'})
@@ -38,8 +36,6 @@ PREDICATES = ('belongs_to', 'references', 'applies_to', 'supersedes', 'connects'
 MAX_BATCH_CHUNKS = 20
 MAX_BATCH_CHARS = 12000
 MAX_CHUNK_CHARS = 2000
-MAX_ITEMS = 100
-MAX_ALIASES = 8
 MAX_ATTEMPTS = 3
 OPERATOR_CANCELLED = 'operator_cancelled'
 
@@ -64,7 +60,7 @@ def _model_client(purpose='graph'):
 def _call_model(client, prompt):
     from model_gateway.chat import ChatRequest, chat_generate
     result = chat_generate(client, ChatRequest(messages=(
-        {'role': 'system', 'content': SYSTEM}, {'role': 'user', 'content': prompt}), max_tokens=MAX_OUTPUT_TOKENS))
+        {'role': 'system', 'content': SYSTEM}, {'role': 'user', 'content': prompt})))
     return result.text, dict(result.usage or {})
 
 
@@ -106,8 +102,7 @@ def _parse_batch(text, batch):
         raw = re.sub(r'^```(?:json)?\s*|\s*```$', '', raw)
     body = json.loads(raw, object_pairs_hook=_no_duplicates)
     if (not isinstance(body, dict) or set(body) != {'entities', 'relations'}
-            or not isinstance(body['entities'], list) or not isinstance(body['relations'], list)
-            or len(body['entities']) > MAX_ITEMS or len(body['relations']) > MAX_ITEMS):
+            or not isinstance(body['entities'], list) or not isinstance(body['relations'], list)):
         raise ValueError('invalid schema')
     chunks = dict(batch)
     entities, relations, dropped = [], [], 0
@@ -129,7 +124,7 @@ def _parse_batch(text, batch):
             dropped += 1
             continue
         aliases = []
-        for alias in item['aliases'][:MAX_ALIASES]:
+        for alias in item['aliases']:
             try:
                 alias = _text(alias, 64)
             except ValueError:
@@ -211,6 +206,12 @@ def _claim(version_id, artifact_id, profile_id, model_name):
             now = timezone.now()
             stale = (record.status == GraphExtraction.Status.RUNNING
                      and record.started_at < _stale_before(now))
+            # Old enough for recovery does not imply the worker is gone.
+            if stale and connection.vendor == 'postgresql':
+                with connection.cursor() as cursor:
+                    cursor.execute('SELECT pg_try_advisory_xact_lock(%s)', [record.pk])
+                    if not cursor.fetchone()[0]:
+                        return None
             if not stale and (record.status != GraphExtraction.Status.FAILED
                               or record.error == OPERATOR_CANCELLED or record.attempts >= MAX_ATTEMPTS):
                 return None
@@ -255,7 +256,14 @@ def _finish(record, status, *, error='', **fields):
 
 
 def extract_version(record, client, *, access=None):
-    """One model pass over one parse; it always ends succeeded or failed, never stuck running."""
+    """Keep ownership while the model runs, without holding a transaction open."""
+    # Graph job IDs are positive. Agent checkpoints use the negative key space.
+    locked = connection.vendor == 'postgresql'
+    if locked:
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT pg_try_advisory_lock(%s)', [record.pk])
+            if not cursor.fetchone()[0]:
+                return record
     try:
         return _extract_version(record, client, access=access)
     except Invalidated as error:
@@ -265,6 +273,10 @@ def extract_version(record, client, *, access=None):
         report_failure(Fault.GRAPH_PUBLISH, error, run=record.pk, logger=logger)
         _finish(record, GraphExtraction.Status.FAILED, error='extraction_failed')
         return record
+    finally:
+        if locked:
+            with connection.cursor() as cursor:
+                cursor.execute('SELECT pg_advisory_unlock(%s)', [record.pk])
 
 
 def _call_with_upstream_retry(record, client, number, batch, *, gate=None):
@@ -427,11 +439,18 @@ def _extract_version(record, client, *, access=None):
     version = record.version
     chunks = _source_chunks(version.pk, record.parse_artifact_id)
     stamps = {chunk.pk: batch_receipts.source_stamp(chunk) for chunk in chunks}
-    batches = {number: (batch, batch_receipts.batch_stamp(
-        record, number, batch, stamps, system=SYSTEM, prompt=_prompt(batch), max_tokens=MAX_OUTPUT_TOKENS,
-        binding_revision=access.binding_revision if access is not None else None))
-        for number, batch in enumerate(_batches(chunks), 1)}
-    results = batch_receipts.restore_batches(record, batches)
+    def stamp(number, batch, *, previous=False):
+        # The legacy value only reconstructs the signed input fingerprint. It
+        # never reaches the model. Source, prompt and binding must still match.
+        return batch_receipts.batch_stamp(
+            record, number, batch, stamps, system=SYSTEM, prompt=_prompt(batch),
+            max_tokens=12_288 if previous else None,
+            binding_revision=access.binding_revision if access is not None else None)
+
+    batches = {number: (batch, stamp(number, batch))
+               for number, batch in enumerate(_batches(chunks), 1)}
+    results = batch_receipts.restore_batches(
+        record, batches, previous_stamp=lambda n, batch: stamp(n, batch, previous=True))
     reused = len(results)
     if not _collect_batches(record, client, batches, results, access=access):
         return record

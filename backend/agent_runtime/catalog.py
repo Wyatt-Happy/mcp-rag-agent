@@ -206,7 +206,7 @@ class ToolLink:
         return {self.parameter: value}
 
 
-def _json_object(value: object, limit: int) -> _Payload | None:
+def _json_object(value: object, limit: int | None) -> _Payload | None:
     def valid(item: object, depth: int = 0) -> bool:
         if depth > 10:
             return False
@@ -220,7 +220,7 @@ def _json_object(value: object, limit: int) -> _Payload | None:
         if type(value) is not dict or not valid(value):
             return None
         encoded = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode('utf-8')
-        return json.loads(encoded) if len(encoded) <= limit else None
+        return json.loads(encoded) if limit is None or len(encoded) <= limit else None
     except (ValueError, TypeError, RecursionError, UnicodeError):
         return None
 

@@ -566,22 +566,10 @@ def route_automatic_scope(user, run, client, *, disconnected=None, question=None
                                 previous_question=continuation[1] if continuation else None,
                                 conversational=conversational)
     guard()
-    deadline = monotonic() + bounds['route_timeout_seconds']
-
-    def remaining():
-        seconds = deadline - monotonic()
-        if seconds <= 0:
-            raise TimeoutError
-        return seconds
-
-    def authorize():
-        guard()
-        remaining()
 
     class RouteTransport:
-        # The route has a single frozen deadline across all model attempts.
         def __init__(self):
-            self.parts = stream_generate(client, GenerationRequest(prompt, max_tokens=bounds['route_token_budget']))
+            self.parts = stream_generate(client, GenerationRequest(prompt, max_tokens=None))
 
         def __iter__(self):
             return self
@@ -591,16 +579,16 @@ def route_automatic_scope(user, run, client, *, disconnected=None, question=None
 
         def poll(self, *, timeout):
             guard()
-            part = self.parts.poll(timeout=min(.25, timeout, remaining()))
-            authorize()
+            part = self.parts.poll(timeout=min(.25, timeout))
+            guard()
             return part
 
         def close(self):
             self.parts.close()
 
-    stream = ModelStream(RouteTransport, authorize, lambda delay: interrupt.wait(min(delay, remaining())), monotonic)
+    stream = ModelStream(RouteTransport, guard, interrupt.wait, monotonic)
     # Routing is synchronous. The model driver yields only private heartbeats here.
-    reply = stream.collect_reply(4096, control_interval=.25)
+    reply = stream.collect_reply(control_interval=.25)
     reason = ''
     try:
         while True:

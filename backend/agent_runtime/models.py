@@ -15,7 +15,6 @@ from typing import Any
 from .auth import load_document
 from .execution import ExecutionSettings
 from .gateway import (
-    DEFAULT_EXECUTION_TIMEOUT_SECONDS,
     Cancelled,
     GatewayError,
     GatewayMetric,
@@ -167,12 +166,14 @@ def _validate_profile(value: object, *, rerank: bool, embedding: bool) -> None:
         if field in value and (type(value[field]) is not str
                                or not re.fullmatch(r"[a-zA-Z_]\w*", value[field], re.ASCII)):
             raise ValueError("Expected an environment variable name")
-    timeout = value.get("timeout_seconds", DEFAULT_EXECUTION_TIMEOUT_SECONDS)
-    tokens = value.get("max_tokens", 2048)
+    timeout = value.get("timeout_seconds")
+    tokens = value.get("max_tokens")
     concurrency = value.get("max_concurrency", 2)
-    if (type(timeout) not in (int, float) or not 0 < timeout <= TIMEOUT_MAX
+    if ("timeout_seconds" in value and (type(timeout) is not int and type(timeout) is not float
+                                        or not 0 < timeout <= TIMEOUT_MAX)
             or type(concurrency) is not int or concurrency < 1
-            or type(tokens) is not int or tokens < 1 or type(value.get("enable_thinking", False)) is not bool):
+            or "max_tokens" in value and (type(tokens) is not int or tokens < 1)
+            or type(value.get("enable_thinking", False)) is not bool):
         raise ValueError("Invalid model budget or thinking setting")
 
 
@@ -224,6 +225,7 @@ class ModelSet:
 
         # Keep unused profiles portable across hosts with different credentials.
         environment = os.environ if env is None else env
+        settings = execution or ExecutionSettings()
 
         def resolve(name: str) -> str:
             value = environment.get(name)
@@ -240,12 +242,12 @@ class ModelSet:
                     if not _name(override):
                         raise ValueError("Invalid model name in environment")
                     model = override
+            timeout = settings.operation_timeout_seconds if alias in (rank, vector) else settings.timeout_seconds
             return {
                 "base_url": resolve(profile["endpoint_env"]),
                 "model": model,
                 "api_key": resolve(profile["key_env"]) if "key_env" in profile else None,
-                "timeout": profile.get("timeout_seconds", execution.timeout_seconds if execution else
-                                       DEFAULT_EXECUTION_TIMEOUT_SECONDS),
+                "timeout": profile.get("timeout_seconds", timeout),
                 "max_concurrency": profile.get("max_concurrency", execution.max_concurrency if execution else 2),
                 "metrics": partial(metrics, alias) if metrics is not None else None,
                 **{k: profile[k] for k in ("enable_thinking", "max_tokens", "dimensions", "protocol") if k in profile},

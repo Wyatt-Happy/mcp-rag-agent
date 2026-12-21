@@ -53,7 +53,7 @@ import {
   isClarificationAnswerReceipt, isConversationReasoningEvent, isConversationRunArtifacts,
   isBusinessToolEvent, isBusinessRefreshEvent, isConversationActivityEvent,
   businessToolToActivity, businessRefreshToActivity, hasBusinessOnlyReceipt, ACTIVITY_GROUP_LIMIT,
-  normalizeRunArtifacts, REASONING_MAX_BYTES, reasoningBytes,
+  normalizeRunArtifacts,
 } from './features/conversation/conversationArtifacts'
 import type {
   ConversationActivity, ConversationStep, ConversationStepEvent, ConversationComparison,
@@ -192,7 +192,6 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
       taskStreams.delete(task.task_id)
       runSteps.value = runSteps.value.filter(step => step.task_id !== task.task_id)
       runActivities.value = runActivities.value.filter(item => item.task_id !== task.task_id)
-      recountRunReasoning()
     }
     runTasks.value = next
     if (task.status === 'completed' || task.status === 'awaiting_input') taskStream(task).text.value = task.answer || ''
@@ -631,24 +630,18 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
   const runSteps = ref<ConversationStep[]>([])
   const runActivities = ref<ConversationActivity[]>([])
   const runComparison = ref<ConversationComparison | null>(null)
-  let runReasoningBytes = 0
   const pendingClarification = ref<ConversationClarificationRequest | null>(null)
   const clarificationTaskTitle = computed(() =>
     runTasks.value.find(task => task.task_id === pendingClarification.value?.task_id)?.title)
   const clarificationReply = ref('')
   const lastClarificationReceipt = ref<ClarificationAnswerReceipt | null>(null)
   function resetRunArtifacts() {
-    runSteps.value = []; runActivities.value = []; runComparison.value = null; runReasoningBytes = 0
+    runSteps.value = []; runActivities.value = []; runComparison.value = null
     answerInitialVisibleChars.value = 0; restoreTasks()
   }
   function restoreRunArtifacts({ steps, comparison, activities }: ConversationArtifacts) {
     runSteps.value = steps; runComparison.value = comparison
     runActivities.value = activities || []
-    recountRunReasoning()
-  }
-  function recountRunReasoning() {
-    runReasoningBytes = runSteps.value.reduce((size, step) => size + reasoningBytes(step.reasoning ?? ''), 0)
-      + runActivities.value.reduce((size, item) => size + reasoningBytes(item.reasoning ?? ''), 0)
   }
   function settleRunSteps(status: 'completed' | 'failed' | 'cancelled') {
     runSteps.value = runSteps.value.map(step => step.status === 'started'
@@ -663,17 +656,12 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
     if (previous && (previous.kind !== activity.kind || previous.kind === 'narration'
         || activity.task_id !== undefined && previous.task_id !== activity.task_id)) return false
     const next = { ...previous, ...activity }
-    const previousReasoning = reasoningBytes(previous?.reasoning ?? '')
-    const nextReasoning = reasoningBytes(next.reasoning ?? '')
-    if (runReasoningBytes - previousReasoning + nextReasoning > REASONING_MAX_BYTES) return false
     if (existingIndex >= 0) {
-      runReasoningBytes = runReasoningBytes - previousReasoning + nextReasoning
       runActivities.value = runActivities.value.map((item, idx) => idx === existingIndex ? next : item)
       return true
     }
     const report = activity.kind === 'narration'
     if (runActivities.value.filter(item => (item.kind === 'narration') === report).length >= ACTIVITY_GROUP_LIMIT) return false
-    runReasoningBytes += nextReasoning
     runActivities.value = [...runActivities.value, { ...activity }]
     return true
   }
@@ -692,7 +680,6 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
     }
     runActivities.value = runActivities.value.filter(item => !affectedActions.has(item.action_id))
     runSteps.value = runSteps.value.filter(step => step.task_id === undefined || !hiddenTasks.has(step.task_id))
-    recountRunReasoning()
     const replyTaskId = lastClarificationReceipt.value?.task_id
     if (replyTaskId === undefined || hiddenTasks.has(replyTaskId)) {
       clarificationReply.value = ''; lastClarificationReceipt.value = null
@@ -727,9 +714,6 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
         || (runTasks.value.length > 0 || payload.task_id !== undefined) && !runTasks.value.some(
           task => task.task_id === payload.task_id && task.status === 'running')) return false
     if (payload.status === 'delta') {
-      const bytes = reasoningBytes(payload.text)
-      if (runReasoningBytes + bytes > REASONING_MAX_BYTES) return false
-      runReasoningBytes += bytes
       runSteps.value[index] = { ...step, reasoning: (step.reasoning ?? '') + payload.text, reasoningStatus: 'streaming' }
     } else {
       runSteps.value[index] = { ...step, reasoningStatus: 'done', reasoningElapsedMs: payload.elapsed_ms }

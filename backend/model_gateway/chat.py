@@ -8,7 +8,6 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 import http.client
-from itertools import chain
 import json
 import math
 import re
@@ -19,7 +18,7 @@ import urllib.error
 
 from .gateway import (
     HTTPModelClient, MAX_RESPONSE_BYTES, MAX_STREAM_LINE_BYTES, _HTTPModelStream,
-    _ThinkTagSplitter, _model_text,
+    _ThinkTagSplitter, _model_text, _visible_content,
 )
 
 MAX_CHAT_REQUEST_BYTES = 256 * 1024
@@ -94,12 +93,8 @@ def _schema(value):
             _schema(item)
 
 
-# Reasoning models spend thousands of tokens thinking before the visible answer.
-MAX_OUTPUT_TOKENS = 16384
-
-
 def _request_values(messages, tools, tool_choice, max_tokens):
-    if (type(max_tokens) is not int or not 1 <= max_tokens <= MAX_OUTPUT_TOKENS
+    if (max_tokens is not None and (type(max_tokens) is not int or max_tokens <= 0)
             or not isinstance(tool_choice, str) or tool_choice not in {'none', 'auto'}
             or not isinstance(messages, (list, tuple)) or not 1 <= len(messages) <= 64
             or not isinstance(tools, (list, tuple)) or len(tools) > 8):
@@ -181,10 +176,10 @@ class ChatRequest:
     messages: tuple
     tools: tuple = ()
     tool_choice: str = 'none'
-    max_tokens: int = 512
+    max_tokens: int | None = None
     enable_thinking: bool = False
 
-    def __init__(self, *, messages, tools=(), tool_choice='none', max_tokens=512,
+    def __init__(self, *, messages, tools=(), tool_choice='none', max_tokens=None,
                  enable_thinking=False, **unsupported):
         if unsupported or type(enable_thinking) is not bool:
             raise ValueError(_REQUEST_ERROR)
@@ -245,12 +240,16 @@ def _payload(client, request, stream):
             payload['tools'] = [{'type': 'function', 'function': tool}
                                 for tool in _value(request.tools)]
         if client.provider == 'vllm':
-            payload.update(max_tokens=request.max_tokens, tool_choice=request.tool_choice,
+            payload.update(tool_choice=request.tool_choice,
                            chat_template_kwargs={'enable_thinking': request.enable_thinking})
+            if request.max_tokens is not None:
+                payload['max_tokens'] = request.max_tokens
             if stream:
                 payload['stream_options'] = {'include_usage': True}
         else:
-            payload.update(options={'num_predict': request.max_tokens}, think=request.enable_thinking)
+            payload['think'] = request.enable_thinking
+            if request.max_tokens is not None:
+                payload['options'] = {'num_predict': request.max_tokens}
         payload = _value(payload)
         # _request uses the original encoder; measure those exact bytes, including
         # its separators, rather than a smaller compact representation.
@@ -369,11 +368,7 @@ def _text(message, has_call, *, delta=False):
 
 def _completed_text(message, has_call, request):
     value = _text(message, has_call)
-    if not request.enable_thinking:
-        return value
-    splitter = _ThinkTagSplitter()
-    return ''.join(part.text for part in chain(splitter.feed(value), splitter.finish())
-                   if part.kind == 'content')
+    return _visible_content(value) if request.enable_thinking else value
 
 
 def _vllm_complete(body, request):
@@ -459,46 +454,47 @@ def chat_generate(client, request):
     payload = _payload(client, request, False)
     from operations.resource_pressure import require_resource_capacity
     require_resource_capacity('generate')
-    try:
-        with client._request(payload, chat=True) as response:
-            raw = response.read(MAX_RESPONSE_BYTES + 1)
-            if len(raw) > MAX_RESPONSE_BYTES:
-                raise RuntimeError('model_response_too_large')
-            body = _loads(raw)
-            if client.provider == 'vllm':
-                return _vllm_complete(body, request)
-            return _ollama_complete(body, request)
-    except (http.client.HTTPException, urllib.error.URLError, OSError):
-        raise RuntimeError('model_upstream_unavailable') from None
+    body = _loads(client._read_generation(payload, max_tokens=request.max_tokens, chat=True))
+    if client.provider == 'vllm':
+        return _vllm_complete(body, request)
+    return _ollama_complete(body, request)
 
 
-def _lines(response):
+def _lines(response, request):
     received = 0
+    line_size = -1 if request.max_tokens is None else MAX_STREAM_LINE_BYTES + 1
     while True:
-        raw = response.readline(MAX_STREAM_LINE_BYTES + 1)
+        raw = response.readline(line_size)
         if not raw:
             return
-        received += len(raw)
-        if len(raw) > MAX_STREAM_LINE_BYTES or received > MAX_RESPONSE_BYTES:
-            raise RuntimeError('model_response_too_large')
+        if request.max_tokens is not None:
+            received += len(raw)
+            if len(raw) > MAX_STREAM_LINE_BYTES or received > MAX_RESPONSE_BYTES:
+                raise RuntimeError('model_response_too_large')
         try:
             yield raw.decode('utf-8').rstrip('\r\n')
         except UnicodeDecodeError:
             raise RuntimeError(_RESPONSE_ERROR) from None
 
 
-def _sse(response):
+def _sse(response, request):
     data = []
-    for line in _lines(response):
+    frame_bytes = 0
+    for line in _lines(response, request):
         if not line:
             if data:
                 yield '\n'.join(data)
                 data = []
+                frame_bytes = 0
             continue
         if line.startswith(':'):
             continue
         field, separator, value = line.partition(':')
         if field == 'data':
+            if request.max_tokens is not None:
+                frame_bytes += len(value.encode('utf-8')) + 1
+                if frame_bytes > MAX_STREAM_LINE_BYTES:
+                    raise RuntimeError('model_response_too_large')
             data.append(value[1:] if value.startswith(' ') else value)
 
 
@@ -562,7 +558,7 @@ def _vllm_parts(response, request):
     usage = _empty_usage()
     reason = None
     call = None
-    for frame in _sse(response):
+    for frame in _sse(response, request):
         if frame == '[DONE]':
             if reason is None:
                 raise RuntimeError(_RESPONSE_ERROR)
@@ -605,7 +601,7 @@ def _ollama_parts(response, request):
     splitter = _ThinkTagSplitter() if request.enable_thinking else None
     call = None
     usage = _empty_usage()
-    for line in _lines(response):
+    for line in _lines(response, request):
         if not line.strip():
             continue
         body = _loads(line)

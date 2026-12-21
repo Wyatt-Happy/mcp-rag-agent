@@ -43,3 +43,10 @@ python manage.py runserver 127.0.0.1:8000
 - 集成[知识 SDK](workspace_sdk/knowledge.py)时，从服务端已验证的运行上下文派生身份和范围。避免直接采用客户端提供的用户或资料库标识。
 - [MCP stdio 适配器](agent_runtime/mcp.py)接受由宿主预先注册的可信本地程序和只读工具。宿主固定命令、允许的工具名及结果范围，用户输入只作为经校验的工具参数。
 - 若将智能体嵌入独立 ASGI 服务，可按需安装 [requirements-service.txt](../requirements-service.txt)。对外提供服务前应由宿主处理认证、授权和凭据管理。
+
+## 长回答与兼容性
+
+- [模型网关](agent_runtime/gateway.py)默认省略 `max_tokens`，生成不设总时限。独立 Python 调用可显式传入 `max_tokens` 和 `timeout`。建连、检索和其他非生成操作各有自己的限制。
+- [配额结算](conversation/turn_tasks.py)读取 `model_budget.accounting_tokens` 作为本次请求的预估额度。旧事件的 `max_tokens` 仍可读取。实际用量以推理服务的计量为准。
+- [文件清单](conversation/file_inventory.py)在规划器内部使用 `inventory`，前端继续收到 `retrieve`。只对当前可问答的版本提取依据。恢复时校验任务、输入摘要和已发送的事件，沿用原引用序号。
+- [图谱批次](knowledge_graph/batch_receipts.py)可以识别旧版生成参数留下的记录。恢复时仍需通过签名、有效期和输入核对。升级时请保留本实例的密钥和数据卷。

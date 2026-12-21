@@ -61,7 +61,7 @@ def relocate(result, source, target):
     return BatchResult(([current(entry) for entry in entities], [current(entry) for entry in relations], dropped))
 
 
-def restore_batches(record, pending):
+def restore_batches(record, pending, *, previous_stamp=None):
     saved = {}
     rows = GraphBatchReceipt.objects.filter(extraction=record, updated_at__gte=timezone.now() - _LIFETIME)
     for number, payload in rows.values_list('number', 'payload').iterator():
@@ -70,7 +70,8 @@ def restore_batches(record, pending):
         batch, stamp = pending[number]
         try:
             data = signing.loads(payload, salt=_SALT, max_age=_LIFETIME, fallback_keys=[])
-            if data['stamp'] != stamp:
+            if data['stamp'] != stamp and (
+                    previous_stamp is None or data['stamp'] != previous_stamp(number, batch)):
                 continue
             chunks = dict(batch)
             entities = [{**item, 'chunk': chunks[item['chunk']]} for item in data['entities']]

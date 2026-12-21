@@ -13,8 +13,8 @@ export function validTurnTask(value: unknown): value is TurnTask {
     || !['pending', 'running', 'awaiting_input', 'completed', 'failed'].includes(String(value.status))
     || 'restart' in value && (value.restart !== true || value.status !== 'running')) return false
   const completed = value.status === 'completed'
-  const hasAnswer = typeof value.answer === 'string' && value.answer.length <= 1024 * 1024
-    && Array.isArray(value.citations) && value.citations.length <= 100 && value.citations.every(record)
+  const hasAnswer = typeof value.answer === 'string'
+    && Array.isArray(value.citations) && value.citations.every(record)
   if (completed) return typeof value.message_id === 'number' && Number.isSafeInteger(value.message_id)
     && value.message_id > 0 && hasAnswer
   return value.message_id === undefined

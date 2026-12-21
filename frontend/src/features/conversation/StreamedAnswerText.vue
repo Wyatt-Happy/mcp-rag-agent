@@ -57,9 +57,9 @@ function tick(now: number) {
   budget += elapsed * perMs
   const born: Piece[] = []
   let offset = 0
-  while (budget >= 1 && queue.length) {
+  for (const text of queue.splice(0, Math.floor(budget))) {
     budget -= 1
-    born.push({ id: nextId++, text: queue.shift()!, delay: Math.round(offset), born: now })
+    born.push({ id: nextId++, text, delay: Math.round(offset), born: now })
     offset += STEP_MS
   }
   if (!queue.length) budget = 0
@@ -88,7 +88,9 @@ watch(() => props.text, text => {
   if (text === target) return
   // Only an append can be paced; any rewrite (renumbered citations, a new answer) shows at once.
   if (!mounted || still() || !text.startsWith(target)) { settle(); return }
-  queue.push(...split(text.slice(target.length))); target = text
+  // Never spread a network delta into a JS call's argument list.
+  for (const part of split(text.slice(target.length))) queue.push(part)
+  target = text
   schedule()
 }, { flush: 'sync' })
 // Coalesce parent prop changes before showing another scope's static snapshot.

@@ -149,11 +149,14 @@ flowchart LR
 | Feature | Where to look |
 | --- | --- |
 | Conversation and citations | The [Vue workspace](frontend/src/App.vue) renders streamed answers, activity and citations. The service checks access to the source in the current session |
+| File-by-file reading guide | Try “Make a reading guide for this group. Explain what each file is for and cite it.” The service [checks current access and selects a passage](backend/retrieval/inventory.py) for each file, then [summarizes up to six at a time](backend/conversation/file_inventory.py). Files with identical names keep distinct citations. |
 | Hybrid retrieval | [Retrieval services](backend/retrieval/services.py) fuse Milvus dense and BM25 results and pass candidates to the reranker |
 | 3D knowledge sphere | The [graph UI](frontend/src/features/knowledgeGraph/) uses spherical placement and quaternion rotation to navigate visible entities, relationships and sources |
 | Agents and tools | The [agent runtime](backend/agent_runtime/) scopes tools to the caller. The [MCP adapter](backend/agent_runtime/mcp.py) accepts trusted local read-only tools registered by the host |
 | Documents and indexing | [Ingestion jobs](backend/ingestion/tasks.py) handle parsing and publication. The [document module](backend/documents/) tracks access, versions and progress |
 | Graph recovery and diagnostics | [Batch records](backend/knowledge_graph/batch_receipts.py) support extraction recovery and source checks. [Request tracing](backend/agent_runtime/diagnostics.py) links the `X-Request-ID` response header to service logs |
+
+Reopen a long answer to inspect its final citation. Follow-up questions recheck access to the sources. If a connection drops during a file inventory, an eligible run resumes at the first undelivered batch. Try the [file-by-file example](docs/DEPLOY_128GB_EN.md#inventory) on your instance.
 
 <a id="dgx"></a>
 

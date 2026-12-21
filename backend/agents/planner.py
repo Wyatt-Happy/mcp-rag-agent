@@ -46,7 +46,6 @@ from .tools import ToolCall, _output_values, validate_current_output, validate_t
 
 PLANNER_VERSION = "agent-planner/v1"
 PLANNER_WORKFLOW = "model-plan/v1"
-MAX_PLAN_BYTES = 64 * 1024
 MAX_PLAN_STEPS = 32
 
 
@@ -93,8 +92,8 @@ def parse_plan(text, *, knowledge_base_id, max_steps, max_calls):
             or type(max_steps) is not int or not 1 <= max_steps <= MAX_PLAN_STEPS
             or type(max_calls) is not int or not 1 <= max_calls <= MAX_PLAN_STEPS):
         raise PlannerError("planner_budget_invalid")
-    if not isinstance(text, str) or len(text.encode("utf-8")) > MAX_PLAN_BYTES:
-        raise PlannerError("planner_response_too_large")
+    if not isinstance(text, str):
+        raise PlannerError("planner_schema_invalid")
     def unique_fields(pairs):
         result = {}
         for key, value in pairs:
@@ -239,8 +238,14 @@ def _check_planning_run(user, run):
                 cursor.execute("SET LOCAL lock_timeout = '1000ms'")
         current = _lock_run(run.pk, user, run.policy_version)
         _ensure_active(current)
-        if current.status != AgentRun.Status.RUNNING or current.deadline_at <= timezone.now():
+        now = timezone.now()
+        if current.status != AgentRun.Status.RUNNING or current.deadline_at <= now:
             raise PlannerError('planner_deadline_or_cancelled')
+        # Renew the worker lease while the cancellable stream is alive. A lost
+        # worker still expires and a revoked or expired claim cannot be revived.
+        if current.deadline_at - now < timedelta(minutes=1):
+            current.deadline_at = now + timedelta(minutes=2)
+            current.save(update_fields=['deadline_at'])
 
 
 @transaction.atomic
@@ -284,21 +289,21 @@ def _execution_manifest(run, client, prompt):
                           else 'unregistered')
     return {'version': 1, 'planner': PLANNER_VERSION,
             'prompt_sha256': hashlib.sha256(prompt.encode('utf-8')).hexdigest(),
-            'model': model, 'max_output_tokens': min(run.max_tokens, 1024),
-            'reserved_tokens': run.max_tokens, 'token_accounting': 'reserved-output-ceiling',
+            'model': model, 'max_output_tokens': None,
+            'reserved_tokens': run.max_tokens, 'token_accounting': 'reserved-estimate',
             'replay_status': 'unreplayable',
             'limitations': ['model_artifacts_unverified', 'sampling_defaults_unregistered',
                             'execution_dependencies_unregistered']}
 
 
 def _planner_response(user, run, client, prompt):
-    request = GenerationRequest(prompt, max_tokens=min(run.max_tokens, 1024))
+    request = GenerationRequest(prompt)
     if not hasattr(client, 'stream'):
         # Injected non-streaming fixtures are local-only. Production uses the
         # cancellable private HTTP stream so a silent upstream is still checked.
         return generate(client, request)
     parts = stream_generate(client, request)
-    text, size = [], 0
+    text = []
     try:
         while True:
             _check_planning_run(user, run)
@@ -309,9 +314,6 @@ def _planner_response(user, run, client, prompt):
             _check_planning_run(user, run)
             if part is None:
                 continue
-            size += len(part.encode('utf-8'))
-            if size > MAX_PLAN_BYTES:
-                raise PlannerError('planner_response_too_large')
             text.append(part)
         return ''.join(text)
     finally:
@@ -391,7 +393,7 @@ def _execute_model_plan(user, run_id, *, expected_policy_version, client=None, c
         results.append(output)
     result = {"run_id": run.pk, "planner": PLANNER_VERSION,
               "steps": len(planned), "results": results,
-              "token_accounting": "reserved-output-ceiling"}
+              "token_accounting": "reserved-estimate"}
     validate_current_output(result, user=user, library_id=run.knowledge_base_id)
     result['source_fingerprints'] = _result_sources(result)
     with transaction.atomic():

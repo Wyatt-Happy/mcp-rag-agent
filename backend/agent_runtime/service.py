@@ -28,7 +28,7 @@ from .auth import Subject
 from .diagnostics import Fault, RequestTrace, report_failure
 from .durable import DurableSQLiteJournal
 from .journal import Journal, Receipt, Stage, Terminal, project_stage
-from .turn import Binding, Guard, History, Prior, active_turn, render
+from .turn import Binding, Guard, History, Prior, active_turn
 
 Emit = Callable[[str, dict[str, Any]], Awaitable[None]]
 Recheck = Callable[[], Awaitable[None]]
@@ -246,8 +246,7 @@ def create_service(application: str, *, authenticate: Callable[[str], Subject], 
                 run.stage(stage, activity=activity)
             if receipt.status == "completed":
                 answer, check = await restore(actor, run_id)
-                if (type(answer) is not str or not answer.strip() or len(answer) > 262_144
-                        or journal.matches(receipt, answer) is not True):
+                if type(answer) is not str or not answer.strip() or journal.matches(receipt, answer) is not True:
                     raise PermissionError()
                 run.finish("completed", answer, check)
             else:
@@ -288,7 +287,6 @@ def create_service(application: str, *, authenticate: Callable[[str], Subject], 
 
     async def perform(run: _Run, token: str, question: str) -> None:
         chunks: list[str] = []
-        size = 0
 
         def refresh() -> Subject:
             if identity(token) != run.owner:
@@ -301,7 +299,6 @@ def create_service(application: str, *, authenticate: Callable[[str], Subject], 
             refresh()
 
         async def emit(kind: str, payload: dict[str, Any]) -> None:
-            nonlocal size
             active()
             if type(kind) is not str or type(payload) is not dict or any(type(k) is not str for k in payload):
                 raise ValueError("Invalid event")
@@ -315,8 +312,7 @@ def create_service(application: str, *, authenticate: Callable[[str], Subject], 
                     # Validate the receipt but omit it from both stream and journal.
                     project_stage(payload, len(run.events) + 1, activity=True)
             elif kind == "answer" and set(payload) == {"text"} and type(payload["text"]) is str:
-                size += len(payload["text"])
-                if size > 262_144 or not payload["text"]:
+                if not payload["text"]:
                     raise ValueError("Invalid answer chunk")
                 chunks.append(payload["text"])
             else:
@@ -352,8 +348,7 @@ def create_service(application: str, *, authenticate: Callable[[str], Subject], 
                 active_turn.reset(turn_context)
                 _RUN_ID.reset(context)
             active()
-            if (type(answer) is not str or not answer.strip() or len(answer) > 262_144
-                    or (chunks and "".join(chunks) != answer)):
+            if type(answer) is not str or not answer.strip() or (chunks and "".join(chunks) != answer):
                 raise ValueError("Invalid final answer")
             answer.encode("utf-8")
             for parent in run.parents:
@@ -374,7 +369,7 @@ def create_service(application: str, *, authenticate: Callable[[str], Subject], 
             finish(run, "failed")
 
     @app.post("/v1/runs", status_code=202, responses={
-        409: {"description": "Previous run not completed or history full"},
+        409: {"description": "Previous run not completed"},
         429: {"description": "Execution capacity exhausted"},
         **({503: {"description": "Run storage unavailable"}} if durable else {})})
     async def start(body: RunRequest, token: str = Depends(credential)) -> RunStatus:
@@ -411,8 +406,6 @@ def create_service(application: str, *, authenticate: Callable[[str], Subject], 
                 prior.check()
             except Exception:  # noqa: BLE001 - hide host records and policy failures.
                 raise HTTPException(403, "Scope unavailable") from None
-            if len(render(prior.turns)) > 32_768:
-                raise HTTPException(409, "History full")
             if identity(token) != actor:
                 raise HTTPException(404, "Run unavailable")
             run.prior = prior

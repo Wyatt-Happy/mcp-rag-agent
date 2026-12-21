@@ -1785,18 +1785,7 @@ def search(user, query, limit=20, *, knowledge_base_ids=None, project_ids=None,
         chunk.retrieval_score = score
         chunk.retrieval_mode = 'hybrid'
         indexed_entry = index_by_chunk.get(chunk.pk)
-        if indexed_entry is not None:
-            generation = indexed_entry.generation
-            chunk.replay_index = {
-                'generation_id': generation.pk, 'generation': generation.generation,
-                'parser_version': generation.parser_version,
-                'embedding_version': generation.embedding_version if (embedder or generation.embedding_configuration) else 'not-used',
-                'reranker_version': getattr(reranker, 'version', generation.reranker_version) if reranker else 'not-used',
-                'context_version': generation.context_version,
-                'projection_fingerprint': hashlib.sha256(indexed_entry.search_text.encode()).hexdigest(),
-            }
-        else:
-            chunk.replay_index = {'status': 'unindexed'}
+        chunk.replay_index = _index_proof(indexed_entry, hybrid=True, embedder=embedder, reranker=reranker)
     result_limit = RERANK_CANDIDATES if _candidate_only else limit
     rows = [chunk for _, chunk in scored]
     if not _candidate_only:
@@ -2015,6 +2004,21 @@ def _fanout_replay_index(original, current):
                 or re.fullmatch('[a-f0-9]{64}', proof['projection_fingerprint']) is None):
             raise ValueError('searcher_index_proof_invalid')
     return dict(proof)
+
+
+def _index_proof(entry, *, hybrid=False, embedder=None, reranker=None):
+    if entry is None:
+        return {'status': 'unindexed'}
+    generation = entry.generation
+    return {
+        'generation_id': generation.pk, 'generation': generation.generation,
+        'parser_version': generation.parser_version,
+        'embedding_version': (generation.embedding_version
+                              if hybrid and (embedder or generation.embedding_configuration) else 'not-used'),
+        'reranker_version': getattr(reranker, 'version', generation.reranker_version) if reranker else 'not-used',
+        'context_version': generation.context_version,
+        'projection_fingerprint': hashlib.sha256(entry.search_text.encode()).hexdigest(),
+    }
 
 
 def _version_registry(user, kb_ids, version_ids):

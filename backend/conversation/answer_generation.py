@@ -6,7 +6,6 @@ from types import SimpleNamespace
 
 from agent_runtime import workspace_answer as answers
 from agent_runtime.workspace_answer import (
-    ANSWER_MAX_BYTES,
     INTENT_DIRECT,
     INTENT_MAX_TOKENS,
     INTENT_RETRIEVE,
@@ -25,7 +24,7 @@ from retrieval.workbook_evidence import record_view, rule_view
 from .answer_calculation import CalculationStream, render_calculation_answer
 
 __all__ = (
-    'ANSWER_MAX_BYTES', 'INTENT_DIRECT', 'INTENT_MAX_TOKENS', 'INTENT_RETRIEVE', 'INTENT_REUSE',
+    'INTENT_DIRECT', 'INTENT_MAX_TOKENS', 'INTENT_RETRIEVE', 'INTENT_REUSE',
     'INTENT_WEB', 'INTENT_WORDS', 'REFUSAL', 'CitedStream', 'bound_pdf_page_ranges', 'calculation_prompt',
     'calculation_requested', 'calculation_sources', 'cited_prompt', 'claims_for', 'direct_prompt',
     'intent_prompt', 'mixed_answer_prompt', 'parse_intent', 'render_calculation_answer', 'render_mixed_answer',
@@ -62,14 +61,14 @@ def _docx_structure(chunk, source):
             or type(paragraph) is not int or paragraph < 1
             or locator.get('extraction') or getattr(chunk, 'content_kind', None) == 'parent'):
         return {}
-    result = {'paragraph': paragraph}
+    result: dict[str, object] = {'paragraph': paragraph}
     style = locator.get('section')
     if isinstance(style, str) and style and style != f'paragraph-{paragraph}':
         result['style_id'] = style
     outline = locator.get('outline_level')
-    has_outline = type(outline) is int and 0 <= outline < 9
-    if has_outline:
+    if type(outline) is int and 0 <= outline < 9:
         result['outline_level'] = outline + 1
+    has_outline = 'outline_level' in result
     path = getattr(chunk, 'section_path', ()) or ()
     heading_path = path[:-1] if has_outline else path
     parents = [span for span in getattr(chunk, 'source_spans', ()) or ()
@@ -105,7 +104,7 @@ def bound_pdf_page_ranges(chunk, citation):
     if pages and page not in pages:
         return []
 
-    ranges = []
+    ranges: list[list[int]] = []
     for physical_page in sorted(pages or {page}):
         if ranges and ranges[-1][1] + 1 == physical_page:
             ranges[-1][1] = physical_page

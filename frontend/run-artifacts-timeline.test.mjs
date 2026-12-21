@@ -215,7 +215,7 @@ test('a historical interrupted timeline starts collapsed and defers fetching tex
   assert.equal(loads, 1)
 })
 
-test('thinking event and snapshot guards require exact fields, UTF-8 quotas and consistent step identity', () => {
+test('thinking frames require exact fields and UTF-8 framing while snapshots preserve complete reasoning', () => {
   const delta = { step_id: 'answer_generation', status: 'delta', text: '😀', task_id: 4 }
   assert.equal(isConversationReasoningEvent(delta), true)
   assert.equal(isConversationReasoningEvent({ ...delta, text: '😀'.repeat(4097) }), false)
@@ -231,7 +231,8 @@ test('thinking event and snapshot guards require exact fields, UTF-8 quotas and 
   assert.equal(isConversationRunArtifacts({ ...snapshot, steps: [step, step] }), false)
   assert.equal(isConversationRunArtifacts({ ...snapshot, steps: [{ ...step, reasoning_status: 'streaming' }] }), false)
   assert.equal(isConversationRunArtifacts({ ...snapshot, reasoning_deferred: true }), false)
-  assert.equal(isConversationRunArtifacts({ ...snapshot, steps: [{ ...step, reasoning: '😀'.repeat(16385) }] }), false)
+  assert.equal(isConversationRunArtifacts({ ...snapshot, steps: [{ ...step, reasoning: '😀'.repeat(100000) }] }), true)
+  assert.equal(isConversationRunArtifacts({ ...snapshot, steps: [{ ...step, reasoning: '' }] }), false)
 })
 
 test('leaving an active conversation disposes the timer even before generation ends', async t => {

@@ -1,4 +1,4 @@
-"""Bounded private-model suggestions, persisted for independent human review.
+"""Private-model suggestions, persisted for independent human review.
 
 The source queue is the durable latest completed parse, not a broker message.
 One claim is recorded before inference. An uncertain/expired claim becomes a
@@ -8,7 +8,6 @@ import hashlib
 import json
 import math
 import re
-from time import monotonic
 from uuid import uuid4
 
 from django.contrib.auth import get_user_model
@@ -38,8 +37,9 @@ from .services import ReviewConflict, enqueue_review
 PROMPT_VERSION = 'local-screen/v1'
 MAX_CHUNKS = 8
 MAX_TEXT_CHARS = 1500
-MAX_RESPONSE_BYTES = 16_384
-OUTPUT_TOKENS = 1024
+SCREENING_LEASE_SECONDS = 120
+# The v1 ledger charges fixed reservation units, independent of model generation.
+OUTPUT_RESERVATION_UNITS = 1024
 ENTITY_TYPES = {'project', 'pipeline', 'station', 'equipment', 'term', 'standard', 'clause'}
 
 
@@ -129,7 +129,7 @@ def _prompt(evidence):
         '"confidence":null},"entities":[{"chunk_id":"evidence:ID","name":"source name",'
         '"entity_type":"project|pipeline|station|equipment|term|standard|clause","identifier":"",'
         '"evidence_quote":"verbatim source quote","confidence":null}]}. Confidence is null when unknown '
-        'or a finite number from 0 to 1; use at most 12 entities. Names and identifiers must appear in the quote. '
+        'or a finite number from 0 to 1. Names and identifiers must appear in the quote. '
         'Classification concerns content only and the bounded evidence sample, never legal security classification.\n'
         '<evidence_json>\n' + json.dumps([{'chunk_id': row['chunk_id'], 'text': row['text']}
             for row in evidence], ensure_ascii=False) + '\n</evidence_json>')
@@ -144,10 +144,10 @@ def parse_suggestions(text, evidence):
             value[key] = item
         return value
     def confidence(value):
-        return value is None or type(value) in {int, float} and math.isfinite(value) and 0 <= value <= 1
+        return value is None or type(value) in {int, float} and 0 <= value <= 1 and math.isfinite(value)
     try:
-        if not isinstance(text, str) or len(text.encode()) > MAX_RESPONSE_BYTES:
-            raise ValueError
+        if not isinstance(text, str):
+            raise TypeError
         result = json.loads(text, object_pairs_hook=unique)
         if (not isinstance(result, dict) or set(result) != {'version', 'classification', 'entities'}
                 or type(result['version']) is not int or result['version'] != 1):
@@ -157,8 +157,8 @@ def parse_suggestions(text, evidence):
                 or category['category'] not in {'project', 'standard', 'knowledge', 'unknown'}
                 or not confidence(category['confidence'])):
             raise ValueError
-        if not isinstance(result['entities'], list) or len(result['entities']) > 12:
-            raise ValueError
+        if not isinstance(result['entities'], list):
+            raise TypeError
         sources = {row['chunk_id']: row for row in evidence}
         seen = set()
         for entity in result['entities']:
@@ -309,6 +309,14 @@ def _confirm_screening_quota(task, *, expected_source=None, expected_request=Non
     return settle_quota(key, actual_amount=reservation.amount)
 
 
+def _screening_expiry(saved):
+    expires_at = saved.get('expires_at')
+    if (type(expires_at) not in {int, float}
+            or type(expires_at) is float and not math.isfinite(expires_at)):
+        raise ReviewConflict('invalid_screening_deadline')
+    return expires_at
+
+
 def _expire_screening_task(task, actor):
     """Caller holds the reviewer, library and task locks; never renew a claim."""
     if task.content_retired_at is not None or task.decision != 'pending':
@@ -316,11 +324,7 @@ def _expire_screening_task(task, actor):
     saved = task.decision_details.get('local_screening') if isinstance(task.decision_details, dict) else None
     if not isinstance(saved, dict) or saved.get('state') != 'running':
         return False
-    expires_at = saved.get('expires_at')
-    if (type(expires_at) not in {int, float}
-            or type(expires_at) is float and not math.isfinite(expires_at)):
-        raise ReviewConflict('invalid_screening_deadline')
-    if expires_at > timezone.now().timestamp():
+    if _screening_expiry(saved) > timezone.now().timestamp():
         return False
     try:
         _confirm_screening_quota(task)
@@ -391,14 +395,14 @@ def screen_artifact(actor, artifact_id, *, service_account_id, credential_revisi
                       'profile_id': configuration.get('profile_id'), 'binding_revision': configuration.get('binding_revision')},
             'model_configuration_sha256': _digest(frozen_model), 'prompt_version': PROMPT_VERSION,
             'prompt_sha256': hashlib.sha256(prompt.encode()).hexdigest(), 'claim': str(uuid4()),
-            'expires_at': timezone.now().timestamp() + min(configuration.get('timeout', 60), 120)}
+            'expires_at': timezone.now().timestamp() + SCREENING_LEASE_SECONDS}
         if configuration.get('disabled') or configuration.get('purpose') != 'classification':
             return _record(task, actor, {**result, 'state': 'deferred', 'reason': 'classification_model_unbound'})
         key = f'review:screen:{task.pk}:model_tokens'
-        # No trustworthy input tokenizer/usage exists at this gateway. Reserve
-        # input UTF-8 bytes plus the output cap as a conservative resource bound.
+        # Keep the v1 reservation and recovery keys. The gateway does not expose
+        # measured usage. These accounting units never enter the model request.
         resource_request = {'version': 1, 'input_utf8_bytes': len(prompt.encode()),
-            'output_tokens': OUTPUT_TOKENS, 'prompt_sha256': result['prompt_sha256'],
+            'output_tokens': OUTPUT_RESERVATION_UNITS, 'prompt_sha256': result['prompt_sha256'],
             'prompt_version': PROMPT_VERSION, 'model_name': configuration.get('model', 'unbound'),
             'model_configuration_sha256': result['model_configuration_sha256']}
         result['resource_request'] = resource_request
@@ -421,8 +425,10 @@ def screen_artifact(actor, artifact_id, *, service_account_id, credential_revisi
             _, current, _, _ = _scope(actor, artifact_id, service_account_id, credential_revision,
                                      verify_blob=False)
             current_task = ReviewTask.objects.select_for_update().get(pk=task.pk)
+            saved = current_task.decision_details.get('local_screening')
             if (current != source or current_task.revision != revision or current_task.content_retired_at is not None
-                    or current_task.decision_details.get('local_screening', {}).get('claim') != result['claim']
+                    or current_task.decision != 'pending' or not isinstance(saved, dict)
+                    or saved.get('state') != 'running' or saved.get('claim') != result['claim']
                     or _model_snapshot(current_configuration('classification')) != frozen_model):
                 raise ReviewConflict('screening_input_changed')
             current_reservation = QuotaReservation.objects.select_for_update().filter(pk=reservation.pk).first()
@@ -433,31 +439,34 @@ def screen_artifact(actor, artifact_id, *, service_account_id, credential_revisi
             if QuotaBucket.objects.filter(pk__in=current_reservation.bucket_ids, enabled=True,
                     metric='model_tokens', reserved__gte=current_reservation.amount).count() != len(current_reservation.bucket_ids):
                 raise ReviewConflict('screening_budget_changed')
+            # Reconciliation takes the same row lock. Only the verified worker
+            # can extend its still-live claim, including on silent stream polls.
+            now = timezone.now().timestamp()
+            lease = _screening_expiry(saved)
+            if lease <= now:
+                raise ReviewConflict('screening_lease_expired')
+            if lease - now <= SCREENING_LEASE_SECONDS / 2:
+                saved['expires_at'] = now + SCREENING_LEASE_SECONDS
+                current_task.save(update_fields=['decision_details'])
     try:
         revalidate()
         client = client_from_configuration(configuration)
         if client is None:
             raise ReviewConflict('classification_model_unbound')
-        stream = stream_generate(client, GenerationRequest(prompt, OUTPUT_TOKENS))
+        stream = stream_generate(client, GenerationRequest(prompt))
         parts = []
-        received = 0
-        deadline = monotonic() + min(configuration['timeout'], 120)
         while True:
             revalidate()
-            if monotonic() >= deadline:
-                raise ReviewConflict('classification_timeout')
             try:
-                part = stream.poll(timeout=min(1, max(.01, deadline - monotonic()))) if hasattr(stream, 'poll') else next(stream)
+                part = stream.poll(timeout=1) if hasattr(stream, 'poll') else next(stream)
             except StopIteration:
                 break
-            if part is None:
-                continue
-            received += len(part.encode())
-            if received > MAX_RESPONSE_BYTES:
-                raise ReviewConflict('invalid_model_suggestions')
-            parts.append(part)
+            if part is not None:
+                parts.append(part)
         revalidate()
         outcome = parse_suggestions(''.join(parts), evidence)
+    except TimeoutError:
+        outcome = {'reason': 'classification_timeout'}
     except Exception as error:
         reason = str(error) if isinstance(error, ReviewConflict) else 'classification_unavailable'
         outcome = {'reason': reason if reason in {'invalid_model_suggestions', 'classification_timeout',
@@ -476,8 +485,13 @@ def screen_artifact(actor, artifact_id, *, service_account_id, credential_revisi
         except Exception:
             outcome = {'reason': 'screening_input_changed'}
         task = ReviewTask.objects.select_for_update().get(pk=task.pk)
-        if (task.content_retired_at is not None or task.revision != revision
-                or task.decision_details.get('local_screening', {}).get('claim') != result['claim']):
+        saved = task.decision_details.get('local_screening')
+        if (task.content_retired_at is not None or task.revision != revision or task.decision != 'pending'
+                or not isinstance(saved, dict) or saved.get('claim') != result['claim']
+                or saved.get('state') != 'running'):
+            if task.decision == 'pending' and isinstance(saved, dict) and saved.get('state') == 'running':
+                # A newer live owner must retain its own reservation.
+                return task
             # A concurrent human decision/deletion wins. Never restore retired data.
             try:
                 _confirm_screening_quota(task, expected_source=source, expected_request=resource_request)
@@ -564,7 +578,7 @@ def reconcile_screening_quotas(*, limit=100, after_task_id=0):
                 if reservation is None:
                     continue
                 # Claim committed before inference; exact upstream use may be
-                # unknown. Confirm the original conservative resource bound, never
+                # unknown. Confirm the original reserved units, never
                 # release all capacity or resubmit the model request.
                 _confirm_screening_quota(task)
                 result['settled'] += 1

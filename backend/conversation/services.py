@@ -33,7 +33,6 @@ from model_gateway.gateway import (
     _private_endpoint_host,
     _public_model_origin_allowed,
     GenerationRequest,
-    HTTPModelClient,
     ModelStreamChunk,
     default_client,
     generate,
@@ -59,7 +58,7 @@ from .history import (
 from .run_artifacts import REVOKED_CODES, ReasoningEmitter, empty_artifacts
 from retrieval.web_search import WebSearchError, search_web, web_search_enabled
 from .answer_generation import (INTENT_DIRECT, INTENT_MAX_TOKENS, INTENT_RETRIEVE, INTENT_REUSE, INTENT_WEB,
-                                ANSWER_MAX_BYTES, REFUSAL, CitedStream, cited_prompt, claims_for, direct_prompt,
+                                REFUSAL, CitedStream, cited_prompt, claims_for, direct_prompt,
                                 calculation_requested, calculation_prompt, calculation_sources, render_calculation_answer,
                                 intent_prompt, mixed_answer_prompt, parse_intent, render_mixed_answer, retain_verified_measurements)
 from .deletion import sources_available
@@ -67,7 +66,7 @@ from .standard_context import attach_source_contexts, freeze_applicability_conte
 from .creation_binding import capture_creation_binding
 from .automatic_scope import (
     automatic_quota_keys, bound_automatic_reservation, create_automatic_run, document_title_candidates,
-    provider_default_answer_length, route_automatic_scope, run_library_ids, run_version_ids, SCOPE_SELECTION_UNSET,
+    route_automatic_scope, run_library_ids, run_version_ids, SCOPE_SELECTION_UNSET,
 )
 from .asset_access import (
     conversation_asset_guards_enabled, current_session_matches, library_read_available, run_content_available,
@@ -652,11 +651,11 @@ def reconcile_model_quotas(*, limit=100):
 
 
 def _partial_run_answer(run):
-    parts, remaining = {}, {}
+    parts = {}
     events = run.events.filter(
         Q(event_type='answer') | Q(event_type='task', payload__restart=True),
-        sequence__lte=run.last_event_sequence).order_by('sequence')[:4096]
-    for event in events:
+        sequence__lte=run.last_event_sequence).order_by('sequence')
+    for event in events.iterator(chunk_size=256):
         if not isinstance(event.payload, dict):
             continue
         task_id = event.payload.get('task_id', 0)
@@ -664,15 +663,11 @@ def _partial_run_answer(run):
             continue
         if event.event_type == 'task':
             parts.pop(task_id, None)
-            remaining.pop(task_id, None)
             continue
         text = event.payload.get('text')
-        space = remaining.get(task_id, 32768)
-        if isinstance(text, str) and space:
-            text = text[:space]
+        if isinstance(text, str):
             parts.setdefault(task_id, []).append(text)
-            remaining[task_id] = space - len(text)
-    return '\n\n'.join(''.join(parts[key]) for key in sorted(parts))[:32768]
+    return '\n\n'.join(''.join(parts[key]) for key in sorted(parts))
 
 
 def _cancel_locked_run(run, *, reason='user_cancelled', defer_quota=False):
@@ -1081,7 +1076,7 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
     """执行一次运行，并在每个事件持久化后立即产出该事件。"""
     from agents.conversation_trace import step_payload
     from agents.conversation_compare import (
-        MAX_RESPONSE_BYTES, prepare_comparison, comparison_clarification, comparison_scope,
+        prepare_comparison, comparison_clarification, comparison_scope,
         comparison_prompt, parse_comparison, render_comparison,
     )
     from .clarification import (
@@ -1295,7 +1290,6 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
             elif payload['status'] == 'done':
                 size, _ = restored_reasoning.get(number, (0, False))
                 restored_reasoning[number] = size, True
-        reasoning.remaining = max(0, reasoning.remaining - sum(size for size, _ in restored_reasoning.values()))
 
     def remember(checkpoint):
         state.update(checkpoint)
@@ -1369,7 +1363,7 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
         if disconnected is not None and disconnected.is_set():
             raise RunConflict('client_disconnected')
 
-    def control_reply(prompt, tokens, purpose, library_ids, sources, *, limit=8000, json_schema=None):
+    def control_reply(prompt, tokens, purpose, library_ids, sources, *, json_schema=None):
         nonlocal model_parts
 
         def require_current_control():
@@ -1378,16 +1372,16 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
             check_business()
 
         def control_budget(recovery):
-            return emit('model_budget', {'purpose': purpose, 'max_tokens': tokens,
+            return emit('model_budget', {'purpose': purpose, 'accounting_tokens': tokens,
                 **({'recovery': True} if recovery else {}),
                 **({'task_id': task_id} if purpose == 'next_intent' else {})})
 
-        model_parts = ModelStream(lambda: _client_parts(client, prompt, tokens, json_schema=json_schema),
+        model_parts = ModelStream(lambda: _client_parts(client, prompt, None, json_schema=json_schema),
                                   require_current_control,
                                   interrupt.wait, monotonic, control_budget if purpose is not None else None,
                                   check_connection)
         try:
-            reply = yield from model_parts.collect_reply(limit, control_interval=CONTROL_AUTHORIZATION_INTERVAL)
+            reply = yield from model_parts.collect_reply(control_interval=CONTROL_AUTHORIZATION_INTERVAL)
             return reply, None
         except (RunConflict, RunInterrupted, OperationalError):
             raise
@@ -1636,6 +1630,7 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                         task for task in planned_tasks
                         if task['intent'] in {INTENT_RETRIEVE, INTENT_REUSE}
                         and task.get('kind') != 'synthesis'
+                        and not task.get('inventory')
                         and not task.get('document_version_ids')
                         and turn_tasks.source_focus(effective_question, task['question'], document_titles)['mode']
                         not in {'explicit', 'inherited'}
@@ -1674,7 +1669,7 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                 retrieval_goals = [task['question'] for task in planned_tasks
                                    if task['intent'] == INTENT_RETRIEVE and task.get('kind') != 'synthesis']
                 business_plan = dialogue and any(task.get('business') for task in planned_tasks)
-                preserve_candidates = any(task['intent'] == INTENT_REUSE or task.get('context_digest')
+                preserve_candidates = any(task.get('inventory') or task['intent'] == INTENT_REUSE or task.get('context_digest')
                     or task['intent'] == INTENT_RETRIEVE and task.get('clarification') for task in planned_tasks)
                 semantic_document_ids = sorted({version_id for task in planned_tasks
                                                 for version_id in task.get('document_version_ids', ())})
@@ -1738,7 +1733,7 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                           if task_mode else intent_prompt(effective_question, memory, web=web_allowed))
                 intent_budget = turn_tasks.PLAN_MAX_TOKENS if task_mode else min(INTENT_MAX_TOKENS, reserved_intent)
                 reply, plan_failure = yield from control_reply(prompt, intent_budget, 'plan' if task_mode else None,
-                                                               library_ids, history_sources, limit=4000)
+                                                               library_ids, history_sources)
                 if plan_failure is None:
                     if task_mode:
                         planned = turn_tasks.parse_plan(reply, effective_question, has_history=bool(memory), web=web_allowed)
@@ -1762,6 +1757,7 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
         # splitting them (or inheriting just the quoted policy) loses the join.
         record = (record_query(effective_question) if library_ids and run.scope_mode == 'auto'
                   and run.task_kind != 'compare' and recalled_answer is None
+                  and not any(task.get('inventory') for task in tasks)
                   and (not structured or len(tasks) == 1 and tasks[0]['intent'] == INTENT_RETRIEVE) else None)
         if record:
             source_registry = current_query_registry(user, library_ids, version_ids=version_ids,
@@ -1837,7 +1833,8 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                 raise RunConflict('access_revoked') from None
             previous_task = previous_tasks.get(task_id, {})
             needed, partial_answer, choices = step.missing, step.partial, step.choices
-            use_task_graph = step.use_graph
+            inventory = task.get('inventory') is True and structured
+            use_task_graph = step.use_graph and not inventory
             if step.wait_before_query(previous_task.get('status')):
                 if previous_task.get('status') != 'awaiting_input':
                     yield emit('task', {**turn_tasks.public_task(task), 'status': 'awaiting_input'})
@@ -1851,7 +1848,7 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                     and not task.get('web') and not task.get('business')
                     and (dialogue or 'calculation' in task or 'context_digest' in task
                          or task.get('clarification', {}).get('suggestions'))):
-                # One 64-token control call per resumed task, mutually exclusive with public_query.
+                # One control call per resumed task. Its accounting estimate is independent of output length.
                 supplement = clarification.answer_payload['text']
                 decision = state.get('clarification_route')
                 if decision is None:
@@ -1898,6 +1895,8 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                     requested = turn_tasks.source_focus(supplied, supplied, supplied_sources)
                     focus = turn_tasks.resumed_focus(focus, requested)
             task_version_ids = version_ids
+            if focus['mode'] != 'general' or replaced:
+                inventory = False
             if focus['version_ids'] is not None:
                 task_version_ids = sorted(set(focus['version_ids']).intersection(
                     version_ids if version_ids is not None else focus['version_ids']))
@@ -1907,7 +1906,7 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                 finished = [item for item in task_results if item['task_id'] in completed_ids]
                 reply, failure = yield from control_reply(
                     turn_tasks.next_prompt(effective_question, task, finished, web=web_allowed),
-                    turn_tasks.NEXT_INTENT_MAX_TOKENS, 'next_intent', library_ids, history_sources, limit=4000)
+                    turn_tasks.NEXT_INTENT_MAX_TOKENS, 'next_intent', library_ids, history_sources)
                 proposal = (turn_tasks.parse_plan(reply, task['question'], has_history=False, web=web_allowed)
                             if failure is None else None)
                 reviewed = proposal[0] if proposal and len(proposal) == 1 else None
@@ -1966,17 +1965,18 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                     web_query = (' '.join(filter(None, (web_query, phrase)))
                                  if isinstance(phrase, str) and 1 <= len(phrase) <= 80
                                  and phrase.isprintable() and phrase in supplement else '')
-            answer_budget = (run.scope_snapshot['bounds']['answer_token_budget']
-                             if run.scope_mode == 'auto' else run.token_budget)
+            accounting_tokens = (run.scope_snapshot['bounds']['answer_token_budget']
+                                 if run.scope_mode == 'auto' else run.token_budget)
             if task_mode:
-                # Use the actual plan and the allowance frozen on this run, including legacy runs.
-                answer_budget = min(4096, answer_budget // len(tasks))
+                # Divide the reservation for settlement only. Never pass it to the generator.
+                accounting_tokens = turn_tasks.answer_reservation_estimate(accounting_tokens, len(tasks))
             if (task_mode and previous_task.get('status') != 'running'
                     and (not resumed_draft or resumed_draft['task_id'] != task_id)):
                 yield emit('task', {**turn_tasks.public_task(task), 'status': 'running',
                                     **({'restart': True} if previous_task.get('answer') else {})})
             gap_note = ''
             document_unavailable = False
+            inventory_gaps = False
             report_groups = []
             source_checkpoint = state.get('document_recall') if recovery is not None else None
             reusable_recall = (not synthesis and not web_requested and not task.get('business')
@@ -1988,6 +1988,7 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                 if any(chunk_id not in restored_by_id for chunk_id in resume_ids):
                     raise RunConflict('access_revoked')
                 resumed_document_chunks = [restored_by_id[chunk_id] for chunk_id in resume_ids]
+                inventory_gaps = source_checkpoint.get('inventory_gaps', False)
             else:
                 resumed_document_chunks = None
             graph, document_request, task_decision = None, None, None
@@ -2110,8 +2111,14 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                         'region_code': query_context['region_code'], 'purpose_code': query_context['purpose_code']}
                         if query_context else {})
                     def lookup_document(query):
-                        nonlocal document_unavailable
+                        nonlocal document_unavailable, inventory_gaps
                         try:
+                            if inventory:
+                                from retrieval.inventory import inventory_sources
+                                rows, inventory_gaps = inventory_sources(
+                                    user, library_ids, version_ids=task_version_ids, as_of=run.query_as_of,
+                                    cancelled=cancellation, **standard_options)
+                                return rows
                             if run.scope_mode == 'auto':
                                 return knowledge._search_turn(user, run, query,
                                     cancelled=cancellation, fanout=search_fanout, search_record=search_record,
@@ -2231,14 +2238,14 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                         yield from report('missing', number=task_id)
                     continue
             if task.get('clarification', {}).get('partial'):
-                answer_budget //= 2
+                accounting_tokens //= 2
             guarded_sources = chunks if synthesis else [*chunks, *history_sources]
             prepared = (prepare_comparison(task_question, chunks, citations=citations)
                         if run.task_kind == 'compare' else None)
             business_observations = (task_business_receipts.get(task_id, []) if not synthesis else [
                 item for prior in sorted(dependencies) for item in task_business_receipts.get(prior, [])])
             business_facts = any(item['status'] == 'ok' for item in business_observations)
-            conflict = _evidence_conflict(chunks) if prepared is None and intent != INTENT_DIRECT else ''
+            conflict = _evidence_conflict(chunks) if not inventory and prepared is None and intent != INTENT_DIRECT else ''
             # A single failed read is a host outcome. A document may independently
             # supply evidence but cannot assert live status or a missing identifier.
             live_notice = (live_read_notice(business_observations[0]['status'])
@@ -2258,6 +2265,10 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
             defer_answer = recalled_answer is not None or bool(conflict) or calculation_mode or mixed_mode or only_live
             if recalled_answer is not None:
                 rendered_prompt = ''
+            elif inventory:
+                from .file_inventory import checked_summaries, description_batches, render_batch, repair_request
+                batches = list(description_batches(task_question, chunks, text_configuration, memory=active_memory))
+                rendered_prompt = json.dumps([prompt for prompt, _ in batches], ensure_ascii=False)
             elif prepared is None:
                 if intent == INTENT_DIRECT and not synthesis and not web_results:
                     rendered_prompt = direct_prompt(task_question, active_memory, allow_general=True)
@@ -2280,7 +2291,8 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                 rendered_prompt = comparison_prompt(prepared,
                     allow_question=use_comparison_engine and not comparison_resume,
                     clarification_text=clarification.answer_payload['text'] if comparison_resume else '') if prepared['result'] is None else ''
-            rendered_prompt = render_text_configuration(text_configuration, rendered_prompt)
+            if not inventory:
+                rendered_prompt = render_text_configuration(text_configuration, rendered_prompt)
             if mixed_mode:
                 rendered_prompt = mixed_answer_prompt(rendered_prompt, business=business_facts)
                 if live_notice:
@@ -2307,6 +2319,8 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                     recall = ({'task_id': task_id, 'chunk_ids': [chunk.pk for chunk in chunks]}
                               if reusable_recall and intent == INTENT_RETRIEVE and chunks
                               and not document_unavailable else None)
+                    if inventory and recall:
+                        recall['inventory_gaps'] = inventory_gaps
                     remember({'capture': capture, 'document_recall': recall})
                 document_route_ran = graph is None or document_request is not None
                 if synthesis or (graph is None and intent != INTENT_DIRECT and library_ids
@@ -2344,6 +2358,72 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                 defer_answer = True
             elif only_live:
                 answer, citations = live_notice, []
+            elif inventory:
+                opening = emit('step', step_payload('answer_generation'))
+                yield opening
+                step_started_at = monotonic()
+                if not batches:
+                    answer = ('当前范围内的资料暂时无法核验，未能生成文件清单。' if inventory_gaps
+                              else '当前问答范围内没有可检索的文件。')
+                    defer_answer = True
+                else:
+                    def require_inventory():
+                        if not running(user, run_id, library_ids, disconnected=disconnected, chunks=guarded_sources):
+                            raise RunConflict('cancelled_or_access_revoked')
+                        check_business()
+
+                    def inventory_reply(prompt, schema):
+                        nonlocal model_parts
+                        for constraint in (schema, None):
+                            require_inventory()
+                            model_parts = ModelStream(
+                                lambda: _client_parts(client, prompt, None, json_schema=constraint),
+                                require_inventory, interrupt.wait, monotonic, check_connection=check_connection)
+                            try:
+                                raw = yield from model_parts.collect_reply(
+                                    control_interval=CONTROL_AUTHORIZATION_INTERVAL)
+                            except RuntimeError as error:
+                                if constraint is None or not getattr(error, 'json_schema_rejected', False):
+                                    raise
+                            else:
+                                return checked_summaries(raw, schema, chunks)
+                            finally:
+                                model_parts = None
+
+                    if len(tasks) == 1 and hasattr(disconnected, 'answer_started'):
+                        disconnected.answer_started()
+                    receipt = state.get('inventory_progress') or {
+                        'task_id': task_id, 'prompt_sha': _digest(rendered_prompt), 'sequences': []}
+                    if receipt['task_id'] != task_id or receipt['prompt_sha'] != _digest(rendered_prompt):
+                        raise RunConflict('resume_unavailable')
+                    delivered = list(StreamEvent.objects.filter(run=run, event_type='answer',
+                        sequence__in=receipt['sequences']).order_by('sequence').values_list('payload', flat=True))
+                    if len(delivered) != len(receipt['sequences']) or any(p.get('task_id') != task_id for p in delivered):
+                        raise RunConflict('resume_unavailable')
+                    answer_parts = [item['text'] for item in delivered]
+                    for number, (prompt, schema) in enumerate(batches):
+                        if number < len(delivered):
+                            continue
+                        if number == 0:
+                            yield emit('model_budget', {'purpose': 'answer', 'task_id': task_id,
+                                                       'accounting_tokens': accounting_tokens})
+                        summaries = yield from inventory_reply(prompt, schema)
+                        retry = [key for key in schema['required'] if key not in summaries]
+                        if retry:
+                            corrected = yield from inventory_reply(*repair_request(retry, chunks, text_configuration))
+                            summaries.update(corrected)
+                        text = render_batch(summaries, schema, chunks, gaps=inventory_gaps)
+                        require_inventory()
+                        with transaction.atomic():
+                            page = emit('answer', {'text': text})
+                            receipt['sequences'].append(page.sequence)
+                            remember({'inventory_progress': receipt})
+                        answer_parts.append(text)
+                        yield page
+                    answer = ''.join(answer_parts)
+                    citations = [{**ref, 'supported_claims': claims_for(answer, number)}
+                                 for number, ref in enumerate(citations, 1)]
+                yield emit('step', step_payload('answer_generation', step_started_at))
             elif recalled_answer is not None or conflict:
                 if recalled_answer is not None:
                     citations = []
@@ -2365,9 +2445,9 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                                        disconnected=disconnected, chunks=guarded_sources):
                             raise RunConflict('cancelled_or_access_revoked')
 
-                    model_parts = ModelStream(lambda: _client_parts(client, rendered_prompt, answer_budget),
+                    model_parts = ModelStream(lambda: _client_parts(client, rendered_prompt, None),
                                               require_current_comparison, interrupt.wait, monotonic)
-                    comparison_text = yield from model_parts.collect_reply(MAX_RESPONSE_BYTES)
+                    comparison_text = yield from model_parts.collect_reply()
                     comparison_result = parse_comparison(comparison_text, prepared,
                         allow_question=use_comparison_engine and not comparison_resume)
                     yield emit('step', step_payload('answer_generation', step_started_at))
@@ -2397,9 +2477,6 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                 step_started_at = monotonic()
                 known_measurements = (set().union(*(_measures(chunk.text) for chunk in chunks))
                                       if not (calculation_mode or mixed_mode) and MEASURE_REQUEST_RE.search(task['question']) else set())
-                provider_length = (not (calculation_mode or mixed_mode or known_measurements)
-                                   and isinstance(client, HTTPModelClient)
-                                   and (not task_mode or provider_default_answer_length(run)))
                 if not running(user, run_id, library_ids,
                                        disconnected=disconnected, chunks=guarded_sources):
                     raise RunConflict('access_revoked')
@@ -2429,7 +2506,7 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
 
                 def start_model():
                     prompt = continuation_prompt(rendered_prompt, answer_parts, markers.cited, CONTINUATION_CONTEXT_CHARS)
-                    return iter(_client_parts(client, prompt, None if provider_length else answer_budget,
+                    return iter(_client_parts(client, prompt, None,
                                               enable_thinking=not calculation_mode))
 
                 def reset_markers():
@@ -2460,7 +2537,6 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                 elif reasoning_size:
                     reasoning.started_at = monotonic()
                 removed_measurements = False
-                response_limit = None if provider_length else min(131072, max(ANSWER_MAX_BYTES, answer_budget * 16))
 
                 def require_current_answer():
                     if not running(user, run_id, library_ids,
@@ -2475,7 +2551,7 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
 
                 def answer_budget_event(recovery):
                     return emit('model_budget', {'purpose': 'answer', 'task_id': task_id,
-                        ('accounting_tokens' if provider_length else 'max_tokens'): answer_budget,
+                        'accounting_tokens': accounting_tokens,
                         **({'recovery': True} if recovery else {})})
 
                 def answer_started():
@@ -2488,7 +2564,7 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                 buffered = yield from model_parts.stream_answer(
                     delivered=answer_parts, feed=lambda text: markers.feed(text), reset=reset_markers,
                     publish=publish_delta, reasoning=reasoning, emit_reasoning=lambda payload: emit('reasoning', payload),
-                    event_type=ModelStreamChunk, response_limit=response_limit,
+                    event_type=ModelStreamChunk, response_limit=None,
                     private=bool(calculation_mode or mixed_mode or known_measurements), calculation=calculation_mode,
                     suppress_reasoning=bool(business_observations), eof=bool(draft.get('eof')),
                     batch_seconds=ANSWER_BATCH_SECONDS, batch_parts=ANSWER_BATCH_PARTS, batch_chars=ANSWER_BATCH_CHARS)
@@ -2649,7 +2725,8 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                                  **({'tasks': turn_tasks.task_snapshot(current)} if task_mode else {})})
                 current.save(update_fields=['last_event_sequence'])
                 if state['stage'] != 'business':
-                    remember({'draft': None, 'staged_answer': None, 'document_recall': None})
+                    remember({'draft': None, 'staged_answer': None, 'document_recall': None,
+                              'inventory_progress': None})
             run = current  # The next task must use the freshly persisted answer/source snapshot.
             if structured:
                 by_reference = {chunk.evidence_reference: chunk for chunk in chunks}

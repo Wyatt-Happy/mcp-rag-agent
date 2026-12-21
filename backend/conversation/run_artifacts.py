@@ -8,7 +8,6 @@ from django.db.models import Q
 from agents.conversation_compare import CLASSIFICATIONS, render_comparison
 from agents.conversation_trace import STEP_RESULTS
 from documents.read_binding import bind_read_service
-from model_gateway.gateway import MAX_RESPONSE_BYTES
 
 from .business_receipts import (
     BUSINESS_ACTIVITY_EVENTS, business_activity_visible, business_hidden_tasks, business_task_hidden, report_activity,
@@ -18,8 +17,9 @@ from .replay import Unreplayable, _authorized_snapshot
 from .turn_tasks import MAX_TASKS
 
 
-REASONING_MAX_BYTES = 65_536
 REASONING_EVENT_BYTES = 16_384
+# Older turns may load details on expansion. Current turns and individual
+# /artifacts/ requests must always return all authorized reasoning.
 REASONING_PAGE_BYTES = 262_144
 REASONING_BATCH_SECONDS = .12
 ACTIVITIES_MAX_PER_RUN = 40
@@ -28,7 +28,7 @@ STEP_IDS = {'intent', 'scope_resolution', 'web_search', 'retrieval', 'evidence_v
 
 
 def empty_artifacts(*, include_activities=False):
-    result = {'steps': [], 'comparison': None, 'reasoning_deferred': False}
+    result: dict[str, object] = {'steps': [], 'comparison': None, 'reasoning_deferred': False}
     if include_activities:
         result['activities'] = []
     return result
@@ -74,16 +74,20 @@ def _comparison_bound(payload, run):
     if payload['status'] != 'completed':
         return (payload['status'] in ('insufficient_evidence', 'needs_clarification') and not rows
                 and render_comparison(payload) == run.answer)
-    if not 1 <= len(rows) <= 20:
+    if not rows:
         return False
     citations = {item['chunk_id']: item for item in run.citations if isinstance(item, dict)
                  and isinstance(item.get('chunk_id'), str)}
-    versions = {'left': set(), 'right': set()}
+    # Index once per bound source so checking every row stays linear in long comparisons.
+    claims = {key: set(values) for key, item in citations.items()
+              if isinstance(values := item.get('supported_claims'), list)
+              and all(isinstance(value, str) for value in values)}
+    versions: dict[str, set[int]] = {'left': set(), 'right': set()}
     for row in rows:
         if (not isinstance(row, dict) or set(row) != {'item', 'classification', 'left', 'right', 'note'}
-                or not isinstance(row['item'], str) or not 1 <= len(row['item']) <= 200 or not row['item'].strip()
+                or not isinstance(row['item'], str) or not row['item'].strip()
                 or not isinstance(row['classification'], str) or row['classification'] not in CLASSIFICATIONS
-                or not isinstance(row['note'], str) or len(row['note']) > 1000):
+                or not isinstance(row['note'], str)):
             return False
         count = 0
         for side, found in versions.items():
@@ -92,14 +96,13 @@ def _comparison_bound(payload, run):
                 continue
             if (not isinstance(source, dict) or set(source) != {'evidence_id', 'version_id', 'quote', 'locator'}
                     or not isinstance(source['evidence_id'], str) or not _bounded_int(source['version_id'], 1)
-                    or not isinstance(source['quote'], str) or not 1 <= len(source['quote']) <= 2000
+                    or not isinstance(source['quote'], str) or not source['quote'].strip()
                     or not isinstance(source['locator'], dict)):
                 return False
             citation = citations.get(source['evidence_id'])
             if (citation is None or source['version_id'] != citation.get('version_id')
                     or source['locator'] != citation.get('locator')
-                    or not isinstance(citation.get('supported_claims'), list)
-                    or source['quote'] not in citation['supported_claims']):
+                    or source['quote'] not in claims.get(source['evidence_id'], ())):
                 return False
             found.add(source['version_id'])
             count += 1
@@ -161,9 +164,11 @@ def build_run_artifacts_map(user, runs, *, available_ids=None, include_activitie
 
     result = {}
     remaining = REASONING_PAGE_BYTES
-    for run in runs:
+    for index, run in enumerate(runs):
         artifacts = result[run.pk] = empty_artifacts(include_activities=include_activities)
-        steps, reasoning, reasoning_done = {}, defaultdict(list), {}
+        steps: dict[tuple[int, str], dict] = {}
+        reasoning: dict[tuple[int, str], list[str]] = defaultdict(list)
+        reasoning_done: dict[tuple[int, str], int] = {}
         business_events = []
         comparison, size = None, 0
         for sequence, kind, payload in events[run.pk]:
@@ -202,7 +207,7 @@ def build_run_artifacts_map(user, runs, *, available_ids=None, include_activitie
                     amount = len(text.encode('utf-8'))
                 except UnicodeError:
                     continue
-                if amount <= REASONING_EVENT_BYTES and size + amount <= REASONING_MAX_BYTES:
+                if amount <= REASONING_EVENT_BYTES:
                     reasoning[key].append(text)
                     size += amount
             elif (set(payload) == keys | {'elapsed_ms'} and payload['status'] == 'done'
@@ -247,11 +252,12 @@ def build_run_artifacts_map(user, runs, *, available_ids=None, include_activitie
         for key in list(reasoning):
             if business_task_hidden(denied, key[0]):
                 size -= sum(len(part.encode('utf-8')) for part in reasoning.pop(key))
-        if size > remaining:
+        if (available_ids is not None and index > 0 and run.status in {'completed', 'failed', 'cancelled'}
+                and size > remaining):
             artifacts['reasoning_deferred'] = True
             remaining = 0
             continue
-        remaining -= size
+        remaining = max(0, remaining - size)
         for key, parts in reasoning.items():
             steps[key].update(reasoning=''.join(parts), reasoning_status=(
                 'done' if key in reasoning_done or run.status in {'completed', 'failed', 'cancelled'} else 'streaming'))
@@ -291,22 +297,17 @@ def active_stream_prefix(user, run, tasks):
             ).order_by('-sequence').values_list('sequence', flat=True).first()
             if restart is not None:
                 query = query.filter(sequence__gt=restart)
-        parts, comparison_bytes = [], 0
+        parts = []
         for kind, payload in query.order_by('sequence').values_list('event_type', 'payload').iterator():
             if not isinstance(payload, dict) or payload.get('task_id') != task_id:
                 continue
             if kind == 'answer' and isinstance(payload.get('text'), str):
                 text = payload['text']
                 try:
-                    text_bytes = len(text.encode('utf-8'))
+                    text.encode('utf-8')
                 except UnicodeError:
                     return None
-                # QA may continue across several provider requests. Its visible
-                # prefix must cover every authorized answer delta at this cursor.
-                if run.task_kind == 'compare':
-                    comparison_bytes += text_bytes
-                    if comparison_bytes > MAX_RESPONSE_BYTES:
-                        return None
+                # Restore every authorized answer delta at this cursor, including comparisons.
                 parts.append(text)
             if kind == 'citation' and isinstance(payload.get('citations'), list):
                 prefix['citations'] = payload['citations']
@@ -324,10 +325,9 @@ def active_stream_prefix(user, run, tasks):
 
 
 class ReasoningEmitter:
-    """Keep one run-wide byte limit and reset flush state for each answer task."""
+    """Frame each task's reasoning for SSE without limiting the generated total."""
 
     def __init__(self):
-        self.remaining = REASONING_MAX_BYTES
         self.start_task()
 
     def start_task(self):
@@ -339,12 +339,7 @@ class ReasoningEmitter:
         self.closed = False
 
     def append(self, text, now):
-        if self.closed or not text or not self.remaining:
-            return False
-        encoded = text.encode('utf-8')
-        text = encoded[:self.remaining].decode('utf-8', errors='ignore')
-        self.remaining = max(0, self.remaining - len(encoded))
-        if not text:
+        if self.closed or not text:
             return False
         if self.started_at is None:
             self.started_at = now
@@ -365,9 +360,13 @@ class ReasoningEmitter:
         pending = ''.join(self.buffer).encode('utf-8')
         self.buffer.clear()
         self.count, self.flush_at = 0, None
-        while pending:
-            text = pending[:REASONING_EVENT_BYTES].decode('utf-8', errors='ignore')
-            pending = pending[len(text.encode('utf-8')):]
+        offset = 0
+        while offset < len(pending):
+            end = min(offset + REASONING_EVENT_BYTES, len(pending))
+            while end < len(pending) and pending[end] & 0xC0 == 0x80:
+                end -= 1  # Move to the start of the next UTF-8 character.
+            text = pending[offset:end].decode('utf-8')
+            offset = end
             yield {'step_id': 'answer_generation', 'status': 'delta', 'text': text}
 
     def finish(self):

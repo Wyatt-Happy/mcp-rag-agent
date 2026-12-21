@@ -1,8 +1,7 @@
-"""Bounded, read-only project suggestions for an owner's private upload."""
+"""Project suggestions from an authorized sample of an owner's private upload."""
 from dataclasses import asdict
 import hashlib
 import json
-from time import monotonic
 
 from identity.administration import current_administrator
 from identity.models import IdentityState, ManagedLocalIdentity
@@ -107,7 +106,6 @@ def propose_upload_route(actor, session_id, *, expected_revision, guard=None):
     if (type(session_id) is not int or session_id < 1
             or type(expected_revision) is not int or expected_revision < 1):
         raise ValueError('Invalid classification binding')
-    deadline = monotonic() + 45
     session = intake_preview._current_session(actor, session_id, expected_revision)
     binding = intake_preview._session_binding(session)
     subject = _subject(actor)
@@ -121,7 +119,7 @@ def propose_upload_route(actor, session_id, *, expected_revision, guard=None):
         'subject': subject, 'catalog': [], 'catalog_sha256': None, 'sample_sha256': None,
         'model': None, 'outcome': 'needs_admin_review', 'project_ids': [], 'reason_code': None}
 
-    def current():
+    def allowed():
         latest = intake_preview._current_session(actor, session_id, expected_revision)
         if intake_preview._session_binding(latest) != binding or _file_identity(path) != identity:
             raise Conflict('intake_source_changed')
@@ -135,14 +133,8 @@ def propose_upload_route(actor, session_id, *, expected_revision, guard=None):
             raise PermissionError('Upload classification no longer permitted')
         return True
 
-    def allowed():
-        current()
-        if monotonic() >= deadline:
-            raise TimeoutError('intake_classification_timeout')
-        return True
-
     def finish(reason, ids=()):
-        current() if reason == 'model_timeout' else allowed()
+        allowed()
         result['reason_code'] = reason
         result['project_ids'] = list(ids)
         result['outcome'] = ('candidate' if reason == 'single_candidate' else
@@ -197,31 +189,23 @@ def propose_upload_route(actor, session_id, *, expected_revision, guard=None):
     from operations.resource_pressure import require_resource_capacity
     allowed()
     require_resource_capacity('generate')
-    model_deadline = min(deadline, monotonic() + 10)
-    parts = stream_generate(client, GenerationRequest(prompt, max_tokens=256))
-    text, received = [], 0
+    parts = stream_generate(client, GenerationRequest(prompt))
+    text = []
     try:
         while True:
             allowed()
-            remaining = model_deadline - monotonic()
-            if remaining <= 0:
-                return finish('model_timeout')
             try:
-                part = parts.poll(timeout=min(0.25, remaining))
+                part = parts.poll(timeout=0.25)
             except StopIteration:
                 allowed()
                 break
             allowed()
             if part is not None:
                 try:
-                    received += len(part.encode('utf-8'))
+                    part.encode('utf-8')
                 except UnicodeError:
                     return finish('invalid_model_output')
-                if received > 4096:
-                    return finish('invalid_model_output')
                 text.append(part)
-        if monotonic() >= model_deadline:
-            return finish('model_timeout')
         reason, ids = _answer(''.join(text), {row['project_id'] for row in rows})
         return finish(reason, ids)
     except TimeoutError:

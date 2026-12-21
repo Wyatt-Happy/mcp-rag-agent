@@ -313,8 +313,14 @@ CELERY_TASK_REJECT_ON_WORKER_LOST = True
 CELERY_TASK_PUBLISH_RETRY = False
 CELERY_WORKER_PREFETCH_MULTIPLIER = 1
 CELERY_WORKER_CONCURRENCY = 1
-CELERY_TASK_SOFT_TIME_LIMIT = MCP_RAG_PARSE_TIMEOUT_SECONDS + 10
-CELERY_TASK_TIME_LIMIT = MCP_RAG_PARSE_TIMEOUT_SECONDS + 15
+# A pool-wide time limit would also kill classification, screening and graph
+# generation. Apply the original parse limits only to the non-generating jobs.
+CELERY_TASK_ANNOTATIONS = {
+    name: {'soft_time_limit': MCP_RAG_PARSE_TIMEOUT_SECONDS + 10, 'time_limit': MCP_RAG_PARSE_TIMEOUT_SECONDS + 15}
+    for name in ('ingestion.check_upload_progress', 'ingestion.parse', 'ingestion.reconcile',
+                 'documents.notify_approvals', 'documents.reconcile_upload_classification',
+                 'documents.warm_docx_prefix', 'operations.run_backup_attempt', 'operations.reconcile_backups')
+}
 CELERY_ENABLE_UTC = True
 CELERY_TIMEZONE = 'UTC'
 CELERY_BEAT_SCHEDULE = {

@@ -94,6 +94,17 @@ test('history stays static', async t => {
   assert.equal(text(history.root), history.state.text); assert.equal(history.frames.size, 0)
 })
 
+test('a single large answer packet settles without exceeding the JavaScript argument stack', async t => {
+  const host = await mount(t)
+  host.state.text = '文'.repeat(130000) + '末尾[1]'
+  await nextTick()
+  host.state.active = false
+  await nextTick()
+  await host.drain(24)
+  assert.ok(text(host.root) === host.state.text)
+  assert.equal(all(host.root).filter(node => node.tag === 'button').length, 1)
+})
+
 test('reopened active snapshots and scope replacement stay static and clean old RAF', async t => {
   const host = await mount(t, { text: '恢复已有前缀', initialVisibleChars: 6 })
   assert.equal(text(host.root), host.state.text); assert.equal(animated(host.root).length, 0)

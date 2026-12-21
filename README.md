@@ -149,11 +149,14 @@ flowchart LR
 | 能力 | 实现入口 |
 | --- | --- |
 | 对话与引用 | [Vue 工作台](frontend/src/App.vue)展示流式回答、执行轨迹和引用。服务端按当前会话和文件权限核对来源 |
+| 逐份整理文件 | 问「请给当前项目组做一份阅读指南，逐份写明资料用途并标出依据」。系统按[当前权限定位原文](backend/retrieval/inventory.py)，[每批最多整理 6 份](backend/conversation/file_inventory.py)，同名文件也各有引用 |
 | 混合检索 | [检索服务](backend/retrieval/services.py)融合 Milvus 稠密向量与 BM25 候选，再交给重排模型 |
 | 3D 知识球体 | [图谱组件](frontend/src/features/knowledgeGraph/)通过球面布局和四元数旋转展示可见实体、关系与出处 |
 | 智能体和工具 | [智能体运行时](backend/agent_runtime/)按授权范围调度工具。[MCP 适配器](backend/agent_runtime/mcp.py)由部署者注册可信的本地只读工具 |
 | 文件与索引 | [摄取任务](backend/ingestion/tasks.py)处理解析与发布，[文件模块](backend/documents/)管理权限、版本和进度 |
 | 图谱恢复与故障定位 | [图谱批次记录](backend/knowledge_graph/batch_receipts.py)用于恢复提取并核对来源。[请求跟踪](backend/agent_runtime/diagnostics.py)通过响应头 `X-Request-ID` 关联服务日志 |
+
+打开历史对话可以查看长回答的末尾引用。追问时，系统会重新检查来源权限。若生成文件清单时断线，满足恢复条件的任务会从尚未发出的批次接续。可按[逐份核对示例](docs/DEPLOY_128GB.md#inventory)在自己的实例中体验。
 
 <a id="dgx"></a>
 

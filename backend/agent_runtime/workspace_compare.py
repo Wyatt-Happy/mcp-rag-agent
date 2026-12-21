@@ -29,7 +29,6 @@ class Excerpt(Protocol):
 
 
 _Source = TypeVar('_Source', bound=Excerpt)
-MAX_RESPONSE_BYTES = 32768
 CLASSIFICATIONS = {
     'same': '一致', 'different': '要求不同', 'one_sided': '仅一侧有依据',
     'not_comparable': '不可直接比较', 'insufficient': '证据不足',
@@ -131,10 +130,11 @@ def comparison_prompt(prepared: Comparison, *, clarification_text: str = '',
            'A missing excerpt, a failed lookup or an access restriction is not a missing user condition. '
            'Prefer partial comparison rows whenever possible. ' if allow_question and not clarification_text else '')
         +
-        'Return 1 to 20 rows; each row has exactly item (1-200 characters), classification, '
-        'left, right, note (0-1000 characters). Classification is same, different, one_sided, '
+        'The rows array must be nonempty and cover the requested items. Each row has exactly '
+        'item (nonempty string), classification, left, right, note (string, may be empty). '
+        'Classification is same, different, one_sided, '
         'not_comparable or insufficient. Each side is null or exactly {"evidence_id":"...",'
-        '"quote":"..."}; quote must be a 1-2000 character contiguous excerpt from that '
+        '"quote":"..."}; quote must be a nonempty contiguous excerpt from that '
         'side. same/different require both sides; one_sided requires exactly one. '
         'Preserve original values, units and conditions. Unknown applicability or incompatible '
         'conditions require not_comparable/insufficient. Missing evidence is not a violation. '
@@ -145,8 +145,7 @@ def comparison_prompt(prepared: Comparison, *, clarification_text: str = '',
         + ('If asked for pages, describe the excerpt\'s 1-based physical PDF page ranges in note. '
            'Use only that excerpt\'s pdf_page_ranges and do not infer a page within a multiple-page range. '
            if any('pdf_page_ranges' in source for source in sources) else '') +
-        'All classifications are suggestions for '
-        'human review. Maximum response is 32768 UTF-8 bytes.\n'
+        'All classifications are suggestions for human review.\n'
         + json.dumps(data, ensure_ascii=False)
     )
 
@@ -170,28 +169,26 @@ def parse_comparison(text: str, prepared: Comparison, *, allow_question: bool = 
     if not isinstance(text, str):
         raise ValueError('Invalid comparison response')  # noqa: TRY004 - existing replay error contract
     try:
-        if len(text.encode('utf-8')) > MAX_RESPONSE_BYTES:
-            raise ValueError('Comparison response exceeds limit')
+        text.encode('utf-8')  # Reject invalid wire text without imposing a response size.
         payload = json.loads(text, object_pairs_hook=_unique_fields,
                              parse_constant=_invalid_constant)
     except (UnicodeError, RecursionError) as error:
         raise ValueError('Invalid comparison response') from error
     if allow_question and isinstance(payload, dict) and set(payload) == {'clarification'}:
         question = payload['clarification']
-        if not isinstance(question, str) or not question.isprintable() or not 1 <= len(question.strip()) <= 300:
+        if not isinstance(question, str) or not question.isprintable() or not question.strip():
             raise ValueError('Invalid comparison clarification')
         return {'clarification': {'kind': 'missing_condition', 'question': question.strip(),
                                   'options': [], 'selection_min': 0, 'selection_max': 0}}
     if (not isinstance(payload, dict) or set(payload) != {'rows'}
-            or not isinstance(payload['rows'], list) or not 1 <= len(payload['rows']) <= 20):
+            or not isinstance(payload['rows'], list) or not payload['rows']):
         raise ValueError('Invalid comparison rows')
     rows = []
     for row in payload['rows']:
         if (not isinstance(row, dict)
                 or set(row) != {'item', 'classification', 'left', 'right', 'note'}
-                or not isinstance(row['item'], str) or not 1 <= len(row['item']) <= 200
-                or not row['item'].strip()
-                or not isinstance(row['note'], str) or len(row['note']) > 1000
+                or not isinstance(row['item'], str) or not row['item'].strip()
+                or not isinstance(row['note'], str)
                 or not isinstance(row['classification'], str)
                 or row['classification'] not in CLASSIFICATIONS):
             raise ValueError('Invalid comparison row')
@@ -202,8 +199,7 @@ def parse_comparison(text: str, prepared: Comparison, *, allow_question: bool = 
                 continue
             if (not isinstance(value, dict) or set(value) != {'evidence_id', 'quote'}
                     or not isinstance(value['evidence_id'], str)
-                    or not isinstance(value['quote'], str)
-                    or not 1 <= len(value['quote']) <= 2000 or not value['quote'].strip()):
+                    or not isinstance(value['quote'], str) or not value['quote'].strip()):
                 raise ValueError('Invalid comparison quotation')
             source = prepared['evidence'].get(value['evidence_id'])
             if (source is None or source['version_id'] != version_id

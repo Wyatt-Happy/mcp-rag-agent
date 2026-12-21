@@ -38,7 +38,7 @@ def plan_schema(*, history_size: int, previous: bool, business: bool,
                 document_version_ids: Collection[int], web: bool = False) -> dict[str, Any]:
     """Constrain the wire shape only. The server still validates every model proposal."""
     actions = ['answer_current']
-    intents = [INTENT_RETRIEVE, INTENT_DIRECT]
+    intents = [INTENT_RETRIEVE, INTENT_DIRECT, 'inventory']
     if web:
         intents.append(INTENT_WEB)
     if history_size or previous:
@@ -127,6 +127,11 @@ def plan_prompt(question: str, memory: Sequence[Turn] = (), *, web: bool = False
             '普通任务context为0。确实缺少指代对象才填"missing"。'
             if not memory and not previous_question else '')
         output_guide = (
+            '文件库已接入，可直接读取当前授权文件。用户要列出库内文件、逐份介绍内容或用途时，'
+            '即使没有给清单或没有明说是哪个库，也只安排一项 intent=inventory，由系统逐份读原文。'
+            '不要索要清单、拆成多项、选部分版本或查业务系统。后续仅补充资料范围时，承接原任务，'
+            '先前助手自称看不到文件不能作为依据。指定某份材料或从全库查一件事用retrieve，'
+            '解释通用文件类型或只整理用户已贴出的材料用direct。'
             '请输出包含conversation_action和tasks数组的完整JSON对象，单个任务也放在数组内。'
             '每项必填title、question、intent。根据用户需要选择来源，不回答问题本身。'
             '可从资料核实的内容直接安排检索，不向用户追问答案。未用的可选字段省略。'
@@ -188,7 +193,7 @@ def plan_prompt(question: str, memory: Sequence[Turn] = (), *, web: bool = False
             '两个原词逐字复制用户给出的不同选项，各不超过100字。按意图推荐其中之一，0表示首项，1表示次项。'
             '不得替用户选择。自填由界面提供，不写进choices。没有可靠候选时不要编造。'
             '例如比较两个未曾说明的方案：在比较任务追问具体是哪两个，依赖该比较的报告不重复提问。'
-            '问题最多240字，只问影响结论的必要信息，不要求密钥或凭据。'
+            '只问影响结论的必要信息，不要求密钥或凭据。'
             '最后检查：用户说先问我、让我选或确认后再做时，提问与后面的交付必须合为一个任务，'
             'question写确认后要完成的原任务，clarification只确认指定的选择，必须填partial:false，先等待用户。'
             '只有用户还要求不依赖该选择的独立部分或需先查表时才允许partial:true。'
@@ -223,7 +228,8 @@ def fallback_plan(question: str, *, structured: bool = False) -> list[Task]:
 def public_task(task: Task) -> Task:
     return {key: value for key, value in task.items()
             if key not in {'kind', 'depends_on', 'clarification', 'public_query', 'web', 'business', 'original_span',
-                           'document_version_ids', 'context', 'context_digest', 'resume_action', 'calculation'}}
+                           'document_version_ids', 'context', 'context_digest', 'resume_action', 'calculation',
+                           'inventory'}}
 
 
 def document_calculation(task: Task) -> bool:
@@ -334,6 +340,8 @@ def _validated_plan(value: object, question: str, *, has_history: bool, web: boo
         return None
     original = previous_question if action == 'continue_previous' and previous_question else question
     allowed = {INTENT_RETRIEVE, INTENT_REUSE, INTENT_DIRECT} | ({INTENT_WEB} if web else set())
+    if structured:
+        allowed.add('inventory')
     required = {'title', 'question', 'intent'}
     optional = {'covers', 'kind', 'depends_on', 'clarification', 'calculation',
                 'document_version_ids', 'context'} if structured else set()
@@ -354,6 +362,17 @@ def _validated_plan(value: object, question: str, *, has_history: bool, web: boo
         task: Task = {'task_id': index, 'title': item['title'].strip(),
                 'question': item['question'].strip(), 'intent': intent, 'status': 'pending'}
         if structured:
+            if intent == 'inventory':
+                if item.get('depends_on') or item.get('kind') == 'synthesis':
+                    return None
+                # This is a read of the host's complete current scope. Sampled title IDs
+                # and live/web flags cannot turn it into a partial or external request.
+                task.update(intent=INTENT_RETRIEVE, inventory=True, context=0)
+                context = item.get('context')
+                if type(context) is int and 0 <= context <= 4:
+                    task['context'] = context
+                tasks.append(task)
+                continue
             span = item.get('original_span')
             if business and isinstance(span, str) and 1 <= len(span.strip()) <= 300 and span in original:
                 task['original_span'] = span
@@ -386,7 +405,7 @@ def _validated_plan(value: object, question: str, *, has_history: bool, web: boo
             if (isinstance(clarification, dict) and 'question' in clarification
                     and set(clarification) <= {'question', 'partial', 'suggestions'}
                     and type(clarification.get('partial', False)) is bool and isinstance(clarification['question'], str)
-                    and 1 <= len(clarification['question'].strip()) <= 240
+                    and clarification['question'].strip()
                     and clarification['question'].strip().isprintable()):
                 if clarification['question'].strip() == task['question']:
                     return None

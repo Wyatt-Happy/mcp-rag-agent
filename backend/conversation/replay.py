@@ -70,12 +70,7 @@ def capture_run(run, client):
     """在执行开始冻结配置；未登记模型工件明确不可完整生成重放。"""
     registered = isinstance(client, HTTPModelClient)
     configuration = getattr(client, 'configuration', {})
-    sampling = {'max_tokens': run.token_budget, 'server_defaults': True}
-    if run.scope_mode == 'auto':
-        bounds = run.scope_snapshot['bounds']
-        sampling.update(max_tokens=bounds['answer_token_budget'], route_max_tokens=bounds['route_token_budget'])
-    if registered and run.task_kind != 'compare':
-        sampling['prose_output_length'] = 'provider'
+    sampling = {'output_length': 'provider', 'server_defaults': True}
     capture = {
         'scope_fingerprint': _scope_fingerprint(run),
         'policy_version': run.policy_version,

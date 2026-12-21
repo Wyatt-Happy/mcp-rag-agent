@@ -421,8 +421,7 @@ class NeedsInput(Exception):
     """Suspend one task until the caller supplies the necessary condition."""
 
     def __init__(self, question: str, partial: str = ""):
-        if (type(question) is not str or not 0 < len(question.strip()) <= 512
-                or type(partial) is not str or len(partial) > 8192):
+        if type(question) is not str or not question.strip() or type(partial) is not str:
             raise ValueError("Invalid clarification")
         super().__init__("Missing input")
         self.question, self.partial = question, partial

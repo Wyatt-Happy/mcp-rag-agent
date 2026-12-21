@@ -19,7 +19,7 @@ from .auth import Resource, Subject
 from .catalog import BusinessResult, _ParameterValidator
 from .evidence import Evidence
 from .feedback import milestone, tool_phase
-from .gateway import DEFAULT_EXECUTION_TIMEOUT_SECONDS, GatewayError, ModelGateway
+from .gateway import GatewayError, ModelGateway
 from .runtime import (
     AIApplication,
     Context,
@@ -29,7 +29,7 @@ from .runtime import (
     _ModelCall,
     _Tools,
 )
-from .turn import Prior, active_turn, answer_sources
+from .turn import HISTORY_INPUT_CHARS, Prior, active_turn, answer_sources
 from .workspace_answer import _mixed_prose
 from .workspace_graph import is_new_query
 from .workspace_turn import live_read_notice
@@ -175,7 +175,7 @@ def _unique(items: list[tuple[str, Any]]) -> Record:
 
 def _parse(raw: str, run: _Execution, allowed: Mapping[str, Record], *,
            feedback: bool = False) -> list[Record]:
-    if type(raw) is not str or len(raw) > 32_768:
+    if type(raw) is not str:
         raise PlanError("Invalid plan")
     data = json.loads(raw, object_pairs_hook=_unique)
     if feedback and type(data) is dict and "feedback" in data:
@@ -407,7 +407,7 @@ def _review_schema(options: list[Record]) -> Record:
 
 
 def _validated_choice(raw: str, options: list[Record]) -> Record | None:
-    if type(raw) is not str or len(raw) > 32768:
+    if type(raw) is not str:
         return None
     choice = json.loads(raw, object_pairs_hook=_unique)
     if type(choice) is not dict or type(choice.get("source")) is not int:
@@ -439,11 +439,11 @@ def _distinct(hits: tuple[Evidence, ...]) -> tuple[Evidence, ...]:
 class Dispatcher:
     """One execution per call. Only opt into parallelism for concurrency-safe host callbacks."""
 
-    def __init__(self, app: AIApplication, planner: Planner, *, timeout: float = DEFAULT_EXECUTION_TIMEOUT_SECONDS,
+    def __init__(self, app: AIApplication, planner: Planner, *, timeout: float | None = None,
                  max_concurrency: int = 1, feedback: bool = False, adaptive: bool = False,
                  review_coverage: bool = False,
                  observe: Callable[[tuple[str, ...]], None] | None = None):
-        if type(timeout) not in (int, float) or not isfinite(timeout) or timeout <= 0:
+        if timeout is not None and (type(timeout) not in (int, float) or not isfinite(timeout) or timeout <= 0):
             raise ValueError("Invalid timeout")
         if type(max_concurrency) is not int or not 1 <= max_concurrency <= 8:
             raise ValueError("Expected max_concurrency between 1 and 8")
@@ -520,7 +520,7 @@ class Dispatcher:
             raw = self.planner.complete(prompt, json_mode=True,
                                         cancelled=_planning_call(run, {"knowledge": options["knowledge"]}))
             run.check()
-            if type(raw) is not str or len(raw) > 32768:
+            if type(raw) is not str:
                 return None
             proposal = json.loads(raw, object_pairs_hook=_unique)
             if type(proposal) is not dict:
@@ -632,7 +632,7 @@ class Dispatcher:
         if run.app._history is not None:
             run._require("memory", "history", "read")
             history = run.app._history()
-            if type(history) is not str or len(history) > 32_768:
+            if type(history) is not str or len(history) > HISTORY_INPUT_CHARS:
                 raise PermissionError("Invalid history")
             run.history = history
         for retry in (False, True):

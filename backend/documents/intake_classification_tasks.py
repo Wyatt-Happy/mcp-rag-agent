@@ -20,6 +20,8 @@ from operations.resource_pressure import ResourcePressureError, require_resource
 from . import automatic_intake, intake_classification, intake_preview, services
 from .models import UploadClassification, UploadSession
 
+CLASSIFICATION_LEASE = timedelta(seconds=60)
+
 
 def _machine(account_id, credential_revision, *, lock=False, binding=None):
     if lock:
@@ -167,7 +169,7 @@ def _claim(session_id, expected_revision, account_id, credential_revision):
             return _transition(session, job, machine, 'retry_exhausted'), None
         try:
             intake_preview._current_session(owner, session.pk, expected_revision)
-            automatic_intake.bound_reservation(session, lock=True)
+            automatic_intake.require_reservation(session)
             source_identity = intake_classification._file_identity(
                 intake_classification.storage.object_path(session.staging_key))
             if source_identity[2] != session.total_size:
@@ -191,7 +193,7 @@ def _claim(session_id, expected_revision, account_id, credential_revision):
         session.save(update_fields=['routing_status', 'routing_revision', 'updated_at'])
         job.source_revision = session.routing_revision
         job.claim_token = uuid.uuid4().hex
-        job.locked_until = now + timedelta(seconds=60)
+        job.locked_until = now + CLASSIFICATION_LEASE
         job.next_attempt_at = None
         job.machine_binding, job.result, job.last_error = machine, {}, ''
         job.attempt_history = [*job.attempt_history, {'attempt': job.attempts,
@@ -203,28 +205,48 @@ def _claim(session_id, expected_revision, account_id, credential_revision):
 
 
 def _guard(session_id, token, revision, machine, binding, source_identity):
+    from .model_dependencies import require_upload_models
+
+    def verify(session, job):
+        require_upload_models(session)
+        if (job is None or session.status != 'received' or session.routing_status != 'classifying'
+                or session.routing_revision != revision or job.source_revision != revision
+                or job.claim_token != token or job.machine_binding != machine
+                or job.locked_until is None or job.locked_until <= timezone.now()):
+            raise Conflict('Classification lease changed')
+        if not _owner_current(session.user, job):
+            raise PermissionError('Upload identity changed')
+        if (services._upload_expired(session) or intake_preview._session_binding(session) != binding
+                or intake_classification._file_identity(
+                    intake_classification.storage.object_path(session.staging_key)) != source_identity):
+            raise Conflict('intake_source_changed')
+
     if not automatic_intake.available():
         raise NotImplementedError('Private upload intake unavailable')
     _machine(machine['account_id'], machine['credential_revision'], binding=machine)
     session = UploadSession.objects.get(pk=session_id)
-    from .model_dependencies import require_upload_models
-    require_upload_models(session)
-    job = UploadClassification.objects.get(upload_session=session)
-    if (session.status != 'received' or session.routing_status != 'classifying'
-            or session.routing_revision != revision or job.source_revision != revision
-            or job.claim_token != token or job.locked_until is None or job.locked_until <= timezone.now()):
-        raise Conflict('Classification lease changed')
-    if not _owner_current(session.user, job):
-        raise PermissionError('Upload identity changed')
-    if (intake_preview._session_binding(session) != binding
-            or intake_classification._file_identity(
-                intake_classification.storage.object_path(session.staging_key)) != source_identity):
-        raise Conflict('intake_source_changed')
+    job = UploadClassification.objects.filter(upload_session=session).first()
+    verify(session, job)
+    if job.locked_until - timezone.now() <= CLASSIFICATION_LEASE / 2:
+        # Race recovery under the original lock order. Never extend a lost
+        # claim or move the expiry of the upload itself.
+        with _locked(session_id, machine['account_id'], machine['credential_revision']) as (
+                _, session, job, current_machine):
+            if current_machine != machine:
+                raise ServiceAccountDenied('Classification service is not authorized')
+            verify(session, job)
+            automatic_intake.require_reservation(session)
+            now = timezone.now()
+            if job.locked_until <= now or services._upload_expired(session):
+                raise Conflict('Classification lease changed')
+            if job.locked_until - now <= CLASSIFICATION_LEASE / 2:
+                job.locked_until = now + CLASSIFICATION_LEASE
+                job.save(update_fields=['locked_until'])
     return True
 
 
 def _finish(session_id, claim, *, result=None, invalidated=None, catalog=None, selection=None):
-    owner, token, revision, machine, binding, source_identity = claim
+    _, token, revision, machine, binding, source_identity = claim
     with _locked(session_id, machine['account_id'], machine['credential_revision']) as (
             owner, session, job, current_machine):
         # Reject late work before interpreting an old result or invalidation.
@@ -247,7 +269,7 @@ def _finish(session_id, claim, *, result=None, invalidated=None, catalog=None, s
                     intake_classification.storage.object_path(session.staging_key)) != source_identity:
                 return _transition(session, job, current_machine, 'stale_scope')
             intake_preview._current_session(owner, session.pk, revision)
-            automatic_intake.bound_reservation(session, lock=True)
+            automatic_intake.require_reservation(session)
         except (PermissionError, Conflict, QuotaError):
             return _transition(session, job, current_machine, 'stale_scope')
         except ValueError as error:

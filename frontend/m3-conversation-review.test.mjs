@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises'
 import { stripTypeScriptTypes } from 'node:module'
 import { compileScript, compileTemplate, parse } from '@vue/compiler-sfc'
 import * as Vue from 'vue'
+import { isConversationClarification, isConversationComparison, isConversationRunArtifacts } from './src/features/conversation/conversationArtifacts.ts'
 
 const settle = async () => { for (let i = 0; i < 10; i++) await new Promise(setImmediate) }
 const children = tree => Array.isArray(tree.children) ? tree.children : tree.children && typeof tree.children === 'object' ? Object.values(tree.children).filter(value => typeof value === 'function').flatMap(slot => slot()) : []
@@ -69,6 +70,30 @@ async function fixture(t) {
   }
   return { app, calls, streams, state, mount, send }
 }
+
+test('long comparison rows survive live and history, malformed final rows are rejected', async t => {
+  const f = await fixture(t), stream = await f.send()
+  const row = comparison.rows[0]
+  const rows = Array.from({ length: 21 }, (_, i) => ({ ...row, item: '核对'.repeat(110) + i,
+    left: { ...row.left, quote: '适用条件。'.repeat(420) }, note: '详细说明。'.repeat(210) + '末项' + i }))
+  const data = { ...comparison, rows }
+  assert.equal(isConversationRunArtifacts({ steps: [], comparison: data, reasoning_deferred: false }), true)
+  await stream.emit('comparison', data, 1)
+  assert.equal(f.app.state().runComparison.value?.rows.at(-1).note, rows.at(-1).note)
+  for (const change of [{ item: ' ' }, { note: 1 }, { left: row.right }, { left: { ...row.left, quote: '' } }]) {
+    const invalid = { ...data, rows: [...rows.slice(0, -1), { ...rows.at(-1), ...change }] }
+    assert.equal(isConversationComparison(invalid), false)
+  }
+})
+
+test('long generated clarification must still be a nonblank question', () => {
+  const request = { schema_version: 1, request_id: '12345678-1234-1234-1234-123456789abc', revision: 1,
+    kind: 'missing_condition', question: '还需要确认的条件。'.repeat(300), options: [],
+    selection_min: 0, selection_max: 0, expires_at: '2030-01-01T00:00:00Z' }
+  assert.equal(isConversationClarification(request), true)
+  assert.equal(isConversationClarification({ ...request, question: ' ' }), false)
+  assert.equal(isConversationClarification({ ...request, question: 0 }), false)
+})
 
 test('M3 actual App comparison omits retired kind selector renders evidence cards and keeps original preview', async t => {
   const f = await fixture(t), stream = await f.send()

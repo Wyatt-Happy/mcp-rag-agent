@@ -4,7 +4,6 @@ import re
 from agent_runtime import workspace_compare
 from conversation.answer_generation import bound_pdf_page_ranges
 
-MAX_RESPONSE_BYTES = workspace_compare.MAX_RESPONSE_BYTES
 CLASSIFICATIONS = workspace_compare.CLASSIFICATIONS
 comparison_prompt = workspace_compare.comparison_prompt
 parse_comparison = workspace_compare.parse_comparison

@@ -28,8 +28,6 @@ export default defineComponent({
       const lines = text.split('\n')
       const starts: number[] = []; let position = 0
       for (const line of lines) { starts.push(position); position += line.length + 1 }
-      // Bound syntax work and generated nodes without truncating the canonical answer.
-      if (text.length > 131072 || lines.length > 2000) return [h('p', text)]
       let tokensLeft = 4096
       let formulasLeft = 128
       function plain(value: string, start: number): VNodeChild[] {
@@ -52,19 +50,23 @@ export default defineComponent({
         if (formulas.length) {
           let offset = 0
           for (const match of formulas) {
-            output.push(...inline(value.slice(offset, match.index), start < 0 ? -1 : start + offset, emphasis), formulasLeft-- > 0
+            for (const child of inline(value.slice(offset, match.index), start < 0 ? -1 : start + offset, emphasis)) output.push(child)
+            output.push(formulasLeft-- > 0
               ? mathNode(match[1] || match[2] || match[3] || match[4], !!(match[1] || match[2]))
               : match[0])
             offset = match.index! + match[0].length
           }
           // Delimiters inside a complete formula never become citation buttons.
-          output.push(...inline(value.slice(offset), start < 0 ? -1 : start + offset, emphasis))
+          for (const child of inline(value.slice(offset), start < 0 ? -1 : start + offset, emphasis)) output.push(child)
           return output
         }
         const pattern = emphasis ? /\[([1-9]\d*)\]|【([1-9]\d*)】|\*\*([^*\n]{1,2048})\*\*|\*([^*\n]{1,2048})\*/g : /\[([1-9]\d*)\]|【([1-9]\d*)】/g
         let offset = 0
         for (const match of value.matchAll(pattern)) {
-          if (tokensLeft-- <= 0) break
+          if (emphasis && tokensLeft-- <= 0) {
+            for (const child of inline(value.slice(offset), start < 0 ? -1 : start + offset, false)) output.push(child)
+            return output
+          }
           output.push(...plain(value.slice(offset, match.index), start < 0 ? -1 : start + offset))
           if (match[1] || match[2]) output.push(props.citationNode(match[0], Number(match[1] || match[2])))
           else if (match[3] || match[4]) output.push(h(match[3] ? 'strong' : 'em', inline(match[3] || match[4], start < 0 ? -1 : start + match.index! + (match[3] ? 2 : 1), false)))
@@ -74,6 +76,30 @@ export default defineComponent({
         output.push(...plain(value.slice(offset), start < 0 ? -1 : start + offset))
         return output
       }
+      // Keep the lightweight layout for long answers. Authorized references
+      // remain interactive, except inside fenced code or complete formulas.
+      function plainBlock(first: number) {
+        const children: VNodeChild[] = []
+        let offset = starts[first]
+        formulasLeft = 0
+        function addText(end: number) {
+          const body = text.slice(offset, end)
+          if (!/[\[【][1-9]/.test(body)) children.push(body)
+          else for (const child of inline(body, -1, false)) children.push(child)
+        }
+        for (let row = first; row < lines.length; row++) {
+          if (!lines[row].startsWith('```')) continue
+          const start = starts[row]
+          addText(start)
+          row++
+          while (row < lines.length && !/^```\s*$/.test(lines[row])) row++
+          offset = starts[row + 1] ?? text.length
+          children.push(text.slice(start, offset))
+        }
+        addText(text.length)
+        return h('p', children)
+      }
+      if (text.length > 131072 || lines.length > 2000) return [plainBlock(0)]
       const cells = (line: string) => line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(cell => cell.trim())
       const divider = (line: string) => cells(line).every(cell => /^:?-{3,}:?$/.test(cell))
       const listItem = (line: string) => /^\s*(?:([-+*])\s+|(\d{1,4})[.)]\s+)(.+)$/.exec(line)
@@ -81,7 +107,7 @@ export default defineComponent({
       let i = 0
       let codeBlockIndex = 0
       while (i < lines.length) {
-        if (output.length >= 512) { output.push(h('p', lines.slice(i).join('\n'))); break }
+        if (output.length >= 512) { output.push(plainBlock(i)); break }
         const line = lines[i]
         if (!line.trim()) { i++; continue }
         const fence = /^```\s*([a-zA-Z0-9_+#.-]{1,24})?\s*$/.exec(line)

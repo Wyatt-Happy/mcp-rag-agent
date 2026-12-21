@@ -8,11 +8,15 @@ import * as Vue from 'vue'
 import { validTurnTask } from './src/features/conversation/turnTasks.ts'
 import { isConversationClarification } from './src/features/conversation/conversationArtifacts.ts'
 
-test('the terminal task accepts long prose within the model transport envelope', () => {
+test('the terminal task accepts long prose and validates every citation record', () => {
   const task = { task_id: 1, title: '长说明', question: '展开说明', status: 'completed',
     intent: 'retrieve', message_id: 1, citations: [], answer: 'a'.repeat(250_000) }
   assert.equal(validTurnTask(task), true)
-  assert.equal(validTurnTask({ ...task, answer: 'a'.repeat(1024 * 1024 + 1) }), false)
+  const citations = Array.from({ length: 150 }, (_, i) => ({ version_id: i + 1 }))
+  assert.equal(validTurnTask({ ...task, answer: 'a'.repeat(1024 * 1024 + 1) }), true)
+  assert.equal(validTurnTask({ ...task, citations }), true)
+  assert.equal(validTurnTask({ ...task, citations: [...citations, null] }), false)
+  assert.equal(validTurnTask({ ...task, answer: null }), false)
 })
 
 const settle = async () => { for (let i = 0; i < 10; i++) await new Promise(setImmediate) }
@@ -278,7 +282,7 @@ test('recovery replaces old labels, rejects replay and hides reports on revocati
   assert.deepEqual(state.runActivities.value, [])
 })
 
-test('activity updates preserve reasoning quota and task ownership when optional fields are omitted', async t => {
+test('activity updates retain complete reasoning and task ownership when optional fields are omitted', async t => {
   const f = await fixture(t), stream = await f.send(), state = f.app.state()
   const started = { kind: 'mcp', role: 'mcp', label: '业务调用', status: 'started', reasoning: 'a'.repeat(16384), task_id: 1 }
   for (let index = 1; index <= 4; index++) {
@@ -291,8 +295,61 @@ test('activity updates preserve reasoning quota and task ownership when optional
   await stream.emit('activity', { ...completed, label: '错误任务', task_id: 2 }, 6)
   assert.equal(state.runActivities.value[0].task_id, 1)
   assert.equal(state.runActivities.value[0].label, '调用完成')
-  await stream.emit('activity', { ...started, action_id: 'overflow', reasoning: 'x' }, 7)
-  assert.equal(state.runActivities.value.length, 4)
+  await stream.emit('activity', { ...started, action_id: 'tail', reasoning: '核对'.repeat(9000) }, 7)
+  assert.equal(state.runActivities.value.length, 5)
+  assert.equal(state.runActivities.value.at(-1).reasoning.length, 18000)
+})
+
+test('task completion and recovery preserve long SSE reasoning, answer and more than 100 references', async t => {
+  const f = await fixture(t), stream = await f.send(), state = f.app.state()
+  const step = { step_id: 'answer_generation', task_id: 1 }
+  const reasoning = '核对😀'.repeat(1600)
+  const sources = Array.from({ length: 150 }, (_, i) => citation(i + 1))
+  const answer = '文'.repeat(1024 * 1024 + 1) + '末尾[150]'
+  const completed = task(1, 'completed', { message_id: 901, answer, citations: sources })
+  let id = 0
+  await stream.emit('task', task(1), ++id)
+  await stream.emit('task', task(1, 'running'), ++id)
+  await stream.emit('step', { ...step, status: 'started', elapsed_ms: 0 }, ++id)
+  for (let i = 0; i < 18; i++) await stream.emit('reasoning', { ...step, status: 'delta', text: reasoning }, ++id)
+  assert.equal(stream.closed, false)
+  await stream.emit('reasoning', { ...step, status: 'done', elapsed_ms: 3600123 }, ++id)
+  await stream.emit('answer', { task_id: 1, text: answer }, ++id)
+  await stream.emit('citation', { task_id: 1, citations: sources }, ++id)
+  await stream.emit('step', { ...step, status: 'completed', elapsed_ms: 3600456 }, ++id)
+  await stream.emit('task', completed, ++id)
+  const terminal = { answer, citations: sources.map(source => ({ ...source, task_id: 1 })), tasks: [completed] }
+  await stream.emit('complete', terminal, ++id)
+  const check = () => {
+    assert.equal(state.runStatus.value, 'completed')
+    assert.equal(state.runSteps.value[0].reasoning.length, reasoning.length * 18)
+    assert.ok(state.answer.value === answer)
+    assert.equal(componentNode(f.app, 'LiveAnswerText').props.citations.at(-1).number, 150)
+  }
+  check()
+  const snapshot = { ...step, status: 'completed', elapsed_ms: 3600456, reasoning: reasoning.repeat(18),
+    reasoning_status: 'done', reasoning_elapsed_ms: 3600123 }
+  f.state.extra = url => url === '/api/conversation/runs/701/' ? reply({ id: 701, status: 'completed',
+    ...terminal, last_event_sequence: id, artifacts: { steps: [snapshot], comparison: null, reasoning_deferred: false } }) : undefined
+  state.answer.value = ''
+  await state.recoverRun(false)
+  check()
+})
+
+test('the end of a long answer still opens its own authorized source outside code and formulas', async t => {
+  const f = await fixture(t), clicks = []
+  const citations = Array.from({ length: 150 }, (_, index) => ({ ...citation(index + 1), number: index + 1, source_available: true }))
+  const inline = await f.mount('./src/features/conversation/InlineCitedAnswer.vue', {
+    text: '文'.repeat(150000) + '\n```\n[1]\n```\n$[2]$\n末项[150]', citations, historical: true,
+    contextKey: 'long-authorized', onCitation: source => clicks.push(source.version_id),
+  })
+  assert.equal(button(inline, '查看来源 1'), undefined)
+  assert.equal(button(inline, '查看来源 2'), undefined)
+  await click(button(inline, '查看来源 150'))
+  assert.deepEqual(clicks, [150])
+  inline.props.citations.at(-1).source_available = false
+  await settle()
+  assert.equal(button(inline, '查看来源 150'), undefined)
 })
 
 test('task App consumes real task events, scopes repeated citation numbers, measures tail and hides only after run completion', async t => {

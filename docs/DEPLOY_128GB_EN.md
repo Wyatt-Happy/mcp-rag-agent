@@ -198,6 +198,18 @@ For an existing provider use a URL reachable from the containers. Within each co
 4. Start **新聊天**. Select the available model and leave the project group unrestricted when using personal files. Ask for the fact, naming the file and requesting a citation.
 5. Compare the answer to the original. Click the source to verify the file, version and passage. A citation number alone cannot establish correctness. Graph extraction can finish after Q&A becomes available.
 
+<a id="inventory"></a>
+
+### Check each file and its citation
+
+Prepare two short UTF-8 files, one with seed planting instructions and one describing how to organize observation photos. Wait for both to be ready for Q&A. Choose a group that contains both files or leave the group unrestricted for personal uploads.
+
+1. Ask “Make a reading guide for this collection. Give the purpose of each file and cite the passage.” The inventory uses one passage per currently authorized, searchable version and processes up to six files per batch. It flags gaps and falls back to a passage when a summary fails validation.
+2. Open both citations and check their filenames and passages. Reopen the conversation and check the last reference again. Follow up with “Which file should I consult before sorting photos?” and verify the source.
+3. If an upload is missing, check its processing status, group sharing and personal Q&A settings. A change in access or version requires a fresh source check.
+
+An inventory sends filenames and selected passages to your configured chat model. Choose a model approved to process those materials. The inventory itself requires no web search.
+
 <a id="capacity"></a>
 
 ## 7. Tune for the available memory
@@ -212,6 +224,8 @@ The [historical DGX runs](../README_EN.md#dgx) used their own inference configur
 | Uploads | 512 MiB per file, 5 GiB per user, 100 GiB each for the workspace and library | Change the byte limits in [compose.yaml](../compose.yaml). Quotas reserve no disk. Parsers may impose separate limits |
 
 Use `free -h` for host memory and `docker compose stats --no-stream` for process groups. Use total available memory on a unified-memory system. Load chat first, then add embedding, reranking and OCR. Reduce concurrency or context length when memory runs low, or choose a smaller quantized model. Latency depends on hardware and workload.
+
+**Long answers and timeouts.** By default the workspace leaves output length to the inference service and imposes no overall generation deadline. Context size, provider settings and proxy timeouts still apply. For a cut-off answer, check the provider's finish reason and the proxy's streaming settings. Increasing a quota does not expand the model context. Parsing and retrieval retain separate timeouts.
 
 <a id="pdf"></a>
 

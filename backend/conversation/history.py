@@ -480,9 +480,34 @@ def continuation_target(user, run):
     return None
 
 
+def _memory_turn(content, remaining, *, latest):
+    """Keep the last request intact when its answer no longer fits the input window."""
+    def size(turn):
+        return len(json.dumps(turn, ensure_ascii=False))
+
+    used = size(content)
+    if used <= remaining:
+        return content, used
+    if not latest:
+        return None
+    marker = '…〔上轮回答中段省略，涉及文件请重新检索原文〕…'
+    room = remaining - size({**content, 'answer': marker})
+    if room < 0:
+        return None
+    answer = content['answer']
+    left = room // 2
+    while True:
+        excerpt = answer[:left] + marker + (answer[-left:] if left else '')
+        shortened = {**content, 'answer': excerpt}
+        used = size(shortened)
+        if used <= remaining:
+            return shortened, used
+        left //= 2
+
+
 @bind_read_service('read')
 def continuation_memory(user, run, *, before_routing=False):
-    """最近四个完整回合、最多6000字符；来源失效时整回合丢弃。"""
+    """模型输入保留最近四轮，长答保留原问及首尾。来源失效时整轮丢弃。"""
     parent = Conversation.objects.filter(pk=run.conversation_id, owner=user, deleted_at__isnull=True)
     if not parent.exists():
         raise PermissionError('Conversation not found')
@@ -535,9 +560,10 @@ def continuation_memory(user, run, *, before_routing=False):
             content['question'] = replacement
         elif supplements:
             content['user_supplements'] = [item[:1000] for item in supplements]
-        size = len(json.dumps(content, ensure_ascii=False))
-        if size > remaining:
+        projected = _memory_turn(content, remaining, latest=not turns)
+        if projected is None:
             break
+        content, size = projected
         remaining -= size
         turns.append(content)
         for chunk in source_rows:

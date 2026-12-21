@@ -11,10 +11,32 @@ from .evidence import Evidence
 
 History = tuple[tuple[str, str], ...]
 Guard = Callable[[], None]
+HISTORY_INPUT_CHARS = 32_768
 
 
 def render(turns: History) -> str:
-    return json.dumps([{"user": q, "answer": a} for q, a in turns], ensure_ascii=False)
+    """Fit recent authorized context to the model input. Keep the stored turns intact."""
+    rows: list[str] = []
+    remaining = HISTORY_INPUT_CHARS - 2  # JSON array brackets
+
+    def excerpt(text: str, width: int) -> str:
+        if len(text) <= 2 * width:
+            return text
+        return text[:width] + "…（中间内容已省略）…" + text[-width:]
+
+    for question, answer in reversed(turns):
+        width = remaining // 2
+        while width > 0:
+            row = json.dumps({"user": excerpt(question, width), "answer": excerpt(answer, width)},
+                             ensure_ascii=False)
+            if len(row) <= remaining:
+                rows.append(row)
+                remaining -= len(row) + 2  # separator before the next older turn
+                break
+            width //= 2  # Escaped characters can expand during JSON serialization.
+        else:
+            break
+    return "[" + ", ".join(reversed(rows)) + "]"
 
 
 @dataclass(frozen=True)

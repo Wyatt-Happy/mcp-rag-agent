@@ -51,9 +51,8 @@ export type ConversationArtifacts = {
   reasoningDeferred: boolean
   activities: ConversationActivity[]
 }
-export const REASONING_MAX_BYTES = 65536
 const utf8 = new TextEncoder()
-export const reasoningBytes = (text: string) => utf8.encode(text).length
+const reasoningBytes = (text: string) => utf8.encode(text).length
 export type ComparisonSource = { evidence_id: string; quote: string; version_id: number; locator: Record<string, unknown> }
 export type ComparisonClassification = 'same' | 'different' | 'one_sided' | 'not_comparable' | 'insufficient'
 export type ComparisonRow = { item: string; classification: ComparisonClassification; left: ComparisonSource | null; right: ComparisonSource | null; note: string }
@@ -86,9 +85,9 @@ function exact(value: unknown, keys: string[]): value is Record<string, unknown>
   return record(value) && Object.keys(value).length === keys.length
     && keys.every(key => Object.prototype.hasOwnProperty.call(value, key))
 }
-function text(value: unknown, min: number, max: number): value is string {
-  return typeof value === 'string' && Array.from(value).length >= min && Array.from(value).length <= max
-    && (min === 0 || !!value.trim())
+function text(value: unknown, min: 0 | 1, max?: number): value is string {
+  return typeof value === 'string' && (min === 0 || !!value.trim())
+    && (max === undefined || Array.from(value).length <= max)
 }
 function positive(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
@@ -103,7 +102,7 @@ export function isConversationClarification(value: unknown): value is Conversati
     'selection_min', 'selection_max', 'expires_at', ...(task ? ['task_id'] : []), ...(suggested ? ['suggestions'] : [])])
     || value.schema_version !== 1
     || task && (value.kind !== 'missing_condition' || !positive(value.task_id) || Number(value.task_id) > 4)
-    || !requestId(value.request_id) || !positive(value.revision) || !text(value.question, 1, 2000)
+    || !requestId(value.request_id) || !positive(value.revision) || !text(value.question, 1)
     || !Array.isArray(value.options) || value.options.length > 20
     || typeof value.expires_at !== 'string' || !/(?:Z|[+-]\d{2}:\d{2})$/.test(value.expires_at)
     || !Number.isFinite(Date.parse(value.expires_at))) return false
@@ -170,7 +169,7 @@ function isSnapshotStep(value: unknown): value is SnapshotStep {
   } else if (!isConversationStepEvent(step)) return false
   if (!('reasoning' in value || 'reasoning_status' in value || 'reasoning_elapsed_ms' in value)) return true
   return step.step_id === 'answer_generation' && typeof reasoning === 'string'
-    && reasoning.length > 0 && reasoning.length <= REASONING_MAX_BYTES
+    && reasoning.length > 0
     && (reasoning_status === 'done' || reasoning_status === 'streaming' && step.status === 'started')
     && (!('reasoning_elapsed_ms' in value) || reasoning_status === 'done' && nonnegative(reasoning_elapsed_ms))
 }
@@ -276,7 +275,7 @@ export function isConversationActivityEvent(value: unknown, sequence?: number): 
   if ('tool_name' in value && !text(value.tool_name, 1, 120)) return false
   if ('elapsed_ms' in value && !nonnegative(value.elapsed_ms)) return false
   if ('task_id' in value && (!positive(value.task_id) || value.task_id > 4)) return false
-  if ('reasoning' in value && (typeof value.reasoning !== 'string' || !value.reasoning || reasoningBytes(value.reasoning) > 16384)) return false
+  if ('reasoning' in value && (typeof value.reasoning !== 'string' || !value.reasoning)) return false
   return typeof value.status === 'string' && ACTIVITY_STATUSES.has(value.status as ActivityStatus)
 }
 
@@ -286,14 +285,13 @@ export function isConversationRunArtifacts(value: unknown): value is Conversatio
   if (!exact(value, expectedKeys) || typeof value.reasoning_deferred !== 'boolean'
       || !Array.isArray(value.steps) || value.steps.length > 30
       || value.comparison !== null && !isConversationComparison(value.comparison)) return false
-  let bytes = 0
   const seen = new Set<string>()
   for (const step of value.steps) {
     if (!isSnapshotStep(step)) return false
     const key = `${step.task_id ?? 0}:${step.step_id}`
     if (seen.has(key)) return false
     seen.add(key)
-    if (step.reasoning !== undefined) bytes += reasoningBytes(step.reasoning)
+    if (value.reasoning_deferred && step.reasoning !== undefined) return false
   }
   if (hasActivities) {
     if (!Array.isArray(value.activities) || value.activities.length > ACTIVITY_GROUP_LIMIT * 2) return false
@@ -308,11 +306,11 @@ export function isConversationRunArtifacts(value: unknown): value is Conversatio
         reports++
       }
       seenActions.add(item.action_id)
-      if (item.reasoning !== undefined) bytes += reasoningBytes(item.reasoning)
+      if (value.reasoning_deferred && item.reasoning !== undefined) return false
     }
     if (reports > ACTIVITY_GROUP_LIMIT || seenActions.size - reports > ACTIVITY_GROUP_LIMIT) return false
   }
-  return bytes <= REASONING_MAX_BYTES && (!value.reasoning_deferred || bytes === 0)
+  return true
 }
 export function normalizeRunArtifacts(payload?: ConversationRunArtifactsPayload): ConversationArtifacts {
   return {
@@ -328,12 +326,12 @@ export function normalizeRunArtifacts(payload?: ConversationRunArtifactsPayload)
 function isComparisonSource(value: unknown): value is ComparisonSource | null {
   return value === null || exact(value, ['evidence_id', 'quote', 'version_id', 'locator'])
     && typeof value.evidence_id === 'string' && /^evidence:[1-9]\d*$/.test(value.evidence_id)
-    && text(value.quote, 1, 2000) && typeof value.version_id === 'number'
+    && text(value.quote, 1) && typeof value.version_id === 'number'
     && Number.isSafeInteger(value.version_id) && value.version_id > 0 && record(value.locator)
 }
 function isComparisonRow(value: unknown): value is ComparisonRow {
   if (!exact(value, ['item', 'classification', 'left', 'right', 'note'])
-    || !text(value.item, 1, 200) || !text(value.note, 0, 1000)
+    || !text(value.item, 1) || !text(value.note, 0)
     || typeof value.classification !== 'string'
     || !['same', 'different', 'one_sided', 'not_comparable', 'insufficient'].includes(value.classification)
     || !isComparisonSource(value.left) || !isComparisonSource(value.right)) return false
@@ -347,7 +345,7 @@ export function isConversationComparison(value: unknown): value is ConversationC
     && value.schema_version === 1 && value.coverage === 'retrieved_excerpt_only'
     && (value.status === 'completed' || value.status === 'insufficient_evidence' || value.status === 'needs_clarification')
     && typeof value.message === 'string' && Array.isArray(value.rows)
-    && (value.status === 'completed' ? value.rows.length >= 1 && value.rows.length <= 20 : value.rows.length === 0)
+    && (value.status === 'completed' ? value.rows.length >= 1 : value.rows.length === 0)
     && value.rows.every(isComparisonRow))) return false
   const rows = value.rows as ComparisonRow[]
   const leftVersions = new Set(rows.flatMap(row => row.left ? [row.left.version_id] : []))

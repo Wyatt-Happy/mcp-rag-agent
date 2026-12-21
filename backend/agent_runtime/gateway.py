@@ -1,4 +1,4 @@
-"""Bounded private model transport and OpenAI chat. No Django or proxy discovery."""
+"""Private model transport and cancellable OpenAI chat. No Django or proxy discovery."""
 from __future__ import annotations
 
 import io
@@ -118,11 +118,15 @@ class _Reader(io.RawIOBase):
             super().close()
 
 
-def _read_json(response: HTTPResponse, limit: int) -> dict[str, Any]:
+def _read_json(response: HTTPResponse, limit: int | None = None) -> dict[str, Any]:
     expected = response.length
-    raw = response.read(limit + 1)
-    if len(raw) > limit:
-        raise GatewayError("response_too_large")
+    if limit is None:
+        # Do not allocate an untrusted Content-Length before receiving the bytes.
+        raw = b"".join(iter(lambda: response.read(64 * 1024), b""))
+    else:
+        raw = response.read(limit + 1)
+        if len(raw) > limit:
+            raise GatewayError("response_too_large")
     if expected is not None and len(raw) != expected:
         raise GatewayError("incomplete")
     return _json_object(raw)
@@ -130,16 +134,13 @@ def _read_json(response: HTTPResponse, limit: int) -> dict[str, Any]:
 
 def _frames(response: HTTPResponse, stream: bool) -> Iterator[dict[str, Any]]:
     if not stream:
-        yield _read_json(response, _MAX_BYTES)
+        yield _read_json(response)
         return
-    remaining = _MAX_BYTES
+    # Some providers send the entire completion in one SSE event.
     while True:
-        line = response.readline(remaining + 1)
+        line = response.readline()
         if not line:
             raise GatewayError("incomplete")
-        remaining -= len(line)
-        if remaining < 0:
-            raise GatewayError("response_too_large")
         line = line.strip()
         if not line or line.startswith((b":", b"event:", b"id:", b"retry:")):
             continue
@@ -212,16 +213,16 @@ class _Reply:
 
 
 class _ModelEndpoint:
-    """Only subclasses choose a request path. The deadline includes queue time."""
+    """Only subclasses choose a request path. Explicit deadlines include queue time."""
 
     _path: str
 
     def __init__(self, base_url: str, model: str, *, api_key: str | None = None,
-                 timeout: float = DEFAULT_EXECUTION_TIMEOUT_SECONDS, max_concurrency: int = 2,
+                 timeout: float | None = DEFAULT_EXECUTION_TIMEOUT_SECONDS, max_concurrency: int = 2,
                  metrics: Callable[[GatewayMetric], None] | None = None):
         self._host, self._port, self._tls = _address(base_url, self._path)
         if (type(model) is not str or not model.strip() or not model.isprintable()
-                or type(timeout) not in (float, int) or not 0 < timeout <= TIMEOUT_MAX
+                or timeout is not None and (type(timeout) not in (float, int) or not 0 < timeout <= TIMEOUT_MAX)
                 or type(max_concurrency) is not int or max_concurrency < 1
                 or api_key and not (isinstance(api_key, str) and api_key.isascii()
                                     and api_key.isprintable() and " " not in api_key)):
@@ -241,20 +242,23 @@ class _ModelEndpoint:
         if self._api_key:
             headers["Authorization"] = "Bearer " + self._api_key
         started = monotonic()
-        deadline = started + self._timeout
+        deadline = None if self._timeout is None else started + self._timeout
         outcome = "cancelled"
         entered = None
         in_flight = 0
         reply = None
         connection = None
 
-        def check() -> float:
+        def check(interval: float = 0.1) -> float:
+            # Polling keeps cancellation live even when no generation deadline is set.
             if cancelled is not None and cancelled():
                 raise GatewayError("cancelled")
+            if deadline is None:
+                return interval
             left = deadline - monotonic()
             if left <= 0:
                 raise GatewayError("timeout")
-            return left
+            return min(left, interval)
 
         class Response(HTTPResponse):
             def __init__(self, sock: socket.socket, **options: Any):
@@ -264,7 +268,7 @@ class _ModelEndpoint:
                 previous.close()
 
         try:
-            while not self._slots.acquire(timeout=min(check(), 0.05)):
+            while not self._slots.acquire(timeout=check(0.05)):
                 pass
             entered = monotonic()
             if self._metrics is not None:
@@ -272,7 +276,7 @@ class _ModelEndpoint:
                     self._active += 1
                     in_flight = self._active
             conn = HTTPSConnection if self._tls else HTTPConnection
-            connection = conn(self._host, self._port, timeout=min(3.0, check()))
+            connection = conn(self._host, self._port, timeout=check(3.0))
             connection.response_class = Response
             connection.connect()
             assert connection.sock is not None
@@ -282,7 +286,7 @@ class _ModelEndpoint:
                 except Exception:  # noqa: BLE001 - avoid disclosing policy provider errors.
                     outcome = "denied"
                     raise PermissionError("Model access changed") from None
-            connection.sock.settimeout(check())
+            connection.sock.settimeout(check(self._timeout or 3.0))
             connection.request("POST", self._path, body, headers)
             with connection.getresponse() as response:
                 if response.status != 200:
@@ -331,12 +335,13 @@ class ModelGateway(_ModelEndpoint):
     _path = "/v1/chat/completions"
 
     def __init__(self, base_url: str, model: str, *, api_key: str | None = None,
-                 timeout: float = DEFAULT_EXECUTION_TIMEOUT_SECONDS, max_concurrency: int = 2, max_tokens: int = 2048,
-                 enable_thinking: bool = False,
+                 timeout: float | None = None, max_concurrency: int = 2,
+                 max_tokens: int | None = None, enable_thinking: bool = False,
                  metrics: Callable[[GatewayMetric], None] | None = None):
         super().__init__(base_url, model, api_key=api_key, timeout=timeout,
                          max_concurrency=max_concurrency, metrics=metrics)
-        if type(max_tokens) is not int or max_tokens < 1 or type(enable_thinking) is not bool:
+        if (max_tokens is not None and (type(max_tokens) is not int or max_tokens < 1)
+                or type(enable_thinking) is not bool):
             raise ValueError("Invalid gateway configuration")
         self._limit, self._think = max_tokens, enable_thinking
 
@@ -372,14 +377,17 @@ class ModelGateway(_ModelEndpoint):
              max_tokens: int | None, cancelled: Cancelled | None,
              output_schema: dict[str, Any] | None = None) -> Iterator[str]:
         tokens = self._limit if max_tokens is None else max_tokens
-        if type(tokens) is not int or not 1 <= tokens <= self._limit or type(json_mode) is not bool:
+        if (tokens is not None and (type(tokens) is not int or tokens < 1
+                                    or self._limit is not None and tokens > self._limit)
+                or type(json_mode) is not bool):
             raise ValueError("Invalid token budget or response format")
         response_format: dict[str, Any] = {"type": "json_object"}
         if output_schema is not None:
             response_format = {"type": "json_schema",
                                "json_schema": {"name": "mra_result", "schema": output_schema, "strict": True}}
         body = json.dumps({
-            "model": self.model, "max_tokens": tokens, "stream": stream, "temperature": 0,
+            "model": self.model, "stream": stream, "temperature": 0,
+            **({"max_tokens": tokens} if tokens is not None else {}),
             "messages": [{"role": "user", "content": _prompt(prompt)}],
             "chat_template_kwargs": {"enable_thinking": self._think and not json_mode},
             **({"response_format": response_format} if json_mode else {}),
