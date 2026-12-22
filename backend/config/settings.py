@@ -184,6 +184,7 @@ MCP_RAG_PARSE_INPUT_BYTES = positive_setting(
     'MCP_RAG_PARSE_INPUT_BYTES', MCP_RAG_MAX_UPLOAD_BYTES)
 MCP_RAG_PARSE_OUTPUT_BYTES = positive_setting(
     'MCP_RAG_PARSE_OUTPUT_BYTES', 2 * 1024 * 1024 * 1024)
+MCP_RAG_PIPELINE_RESERVE_GIB = positive_setting('MCP_RAG_PIPELINE_RESERVE_GIB', 15)
 MCP_RAG_PARSE_TIMEOUT_SECONDS = positive_setting('MCP_RAG_PARSE_TIMEOUT_SECONDS', 300)
 MCP_RAG_DOC_CONVERSION_ROOT = os.environ.get('MCP_RAG_DOC_CONVERSION_ROOT', '')
 MCP_RAG_DOC_CONVERTER_IMAGE = os.environ.get('MCP_RAG_DOC_CONVERTER_IMAGE', '')
@@ -343,9 +344,9 @@ if MCP_RAG_RESOURCE_PRESSURE_COLLECTOR:
         'options': {'queue': 'mra-resource', 'expires': RESOURCE_SAMPLE_EXPIRES_SECONDS}}
 if MCP_RAG_GRAPH_NIGHTLY_ENABLED:
     from celery.schedules import crontab
-    # 02:17 Asia/Shanghai; the beat clock runs in UTC.
+    # Wake the graph queue at 22:00 Asia/Shanghai. Beat runs in UTC.
     CELERY_BEAT_SCHEDULE['extract-knowledge-graph'] = {
-        'task': 'knowledge_graph.extract_nightly', 'schedule': crontab(minute=17, hour=18)}
+        'task': 'knowledge_graph.extract_nightly', 'schedule': crontab(minute=0, hour=14)}
 MCP_RAG_OBJECT_ROOT = os.environ.get('MCP_RAG_OBJECT_ROOT', '')
 MCP_RAG_EVIDENCE_WORKFLOW_ENABLED = os.environ.get('MCP_RAG_EVIDENCE_WORKFLOW_ENABLED', '1' if LOCAL_MODE else '0') == '1'
 if not MCP_RAG_OBJECT_ROOT:

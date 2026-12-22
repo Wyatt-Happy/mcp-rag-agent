@@ -939,13 +939,19 @@ def parse_intake_input(path, source, parser):
     raise ValueError('unsupported_parser')
 
 
-def parse_input(path, version_id, parser, *, config=None, docx_source_sha256=None):
+def parse_input(path, version_id, parser, *, config=None, docx_source_sha256=None, txt_batch=False):
     from .process_config import resolve_process_config
     config = resolve_process_config(config)
+    batch_text = (txt_batch is True and parser == 'text' and config.get('parent_chunk_size') is None
+                  and config.get('tokenizer_snapshot') is not None)
     if config.get('tokenizer_snapshot') is not None:
         if parser not in {'text', 'docx', 'xlsx', 'xls', 'pdf', 'pdfplumber', 'mineru'}:
             raise ValueError('tokenizer_parser_unsupported')
-        config['_tokenizer'] = PinnedTokenizer(Path(path).parent / 'tokenizer.json', config['tokenizer_snapshot'])
+        factory = PinnedTokenizer
+        if batch_text:
+            from .txt_batch import TextTokenizer
+            factory = TextTokenizer
+        config['_tokenizer'] = factory(Path(path).parent / 'tokenizer.json', config['tokenizer_snapshot'])
     unit = 'token' if config.get('_tokenizer') is not None else 'character'
     if parser == 'text':
         chunks, flags = _parse_text(path, version_id, config=config)
@@ -976,7 +982,8 @@ def parse_input(path, version_id, parser, *, config=None, docx_source_sha256=Non
     if config.get('parent_chunk_size') is not None and parser != 'mineru':
         chunks = _attach_table_parents(chunks, config)
     if unit == 'token':
-        record['token_chunking'] = token_chunking_record(chunks, config, config['_tokenizer'])
+        record['token_chunking'] = (config['_tokenizer'].counts(chunks, config) if batch_text else
+                                    token_chunking_record(chunks, config, config['_tokenizer']))
         if any(entry['tokens'] > entry['budget'] for entry in record['token_chunking']['counts']):
             flags = sorted(set(flags) | {'chunk_exceeds_token_budget'})
     if config.get('parent_chunk_size') is not None:

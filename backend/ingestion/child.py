@@ -25,6 +25,11 @@ def main():
     config = request.get('process_config', {})
     if process_config_digest(config) != request['config_digest']:
         raise ValueError('parser_product_invalid')
+    txt_batch = request['parser'] == 'text' and request.get('txt_batch') is True
+    if txt_batch:
+        # Only this short-lived child owns the native thread pool. Never set a
+        # process-wide tokenizer parallelism policy in a shared web/Celery worker.
+        os.environ['RAYON_NUM_THREADS'] = '2'
 
     source = Path(os.environ['MCP_RAG_SANDBOX_INPUT'])
     digest = hashlib.sha256()
@@ -43,7 +48,8 @@ def main():
         raise ValueError('parser_product_invalid')
     else:
         chunks, flags, record = parse_input(source, request['version_id'], request['parser'], config=config,
-            docx_source_sha256=request.get('docx_source_sha256') if request.get('local_raster') else None)
+            docx_source_sha256=request.get('docx_source_sha256') if request.get('local_raster') else None,
+            txt_batch=txt_batch)
     record['process_config_digest'] = request['config_digest']
     if request['parser'] == 'mineru' and record.get('source_sha256') != request['source_sha256']:
         raise ValueError('source_hash_mismatch')

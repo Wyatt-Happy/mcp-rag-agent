@@ -456,6 +456,18 @@ export function installDemoMode(): boolean {
         message: '仅展示模拟配置，未执行实际部署检查。',
       })
     }
+    if (path === '/api/management/graph-sync/' || path === '/api/management/graph-sync/run/') {
+      if (method !== 'GET' || path.endsWith('/run/')) return jsonResponse({ detail: 'Demo is read-only' }, 403)
+      return jsonResponse({
+        model: null, nightly_enabled: false, machine_ready: false,
+        schedule: '22:00–06:00 Asia/Shanghai', window_open: false, pending_versions: null, linking: [],
+        recent: [{
+          id: 1, version_id: 1, document_name: '示例 · 观察手册.txt', model: 'Demo · Graph',
+          status: 'paused', error: 'quiet_window_closed', chunks: 4, entities: 0, aliases: 0,
+          relations: 0, dropped: 0, started_at: '2026-01-01T23:00:00+08:00', finished_at: '2026-01-02T06:00:00+08:00',
+        }],
+      })
+    }
     if (path === '/api/management/web-search/') {
       if (method !== 'GET') return jsonResponse({ detail: 'Demo is read-only' }, 403)
       return jsonResponse({ enabled: false, configured: false, revision: 0, updated_at: null })

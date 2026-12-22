@@ -210,6 +210,19 @@ Prepare two short UTF-8 files, one with seed planting instructions and one descr
 
 An inventory sends filenames and selected passages to your configured chat model. Choose a model approved to process those materials. The inventory itself requires no web search.
 
+<a id="graph-window"></a>
+
+### When the graph updates
+
+Search becomes available as soon as the file is ready for Q&A. On graph-enabled installations open **管理 → 图谱同步** to check the model, service identity, nightly schedule and recent jobs. Skip this section if you installed without the graph module.
+
+1. Bind your graph model in step 5 and approve it for document content. Check the step 3 status output for the `mra-graph` queue. Run `docker compose ps graph scheduler` to confirm that the graph worker and a single Beat scheduler are running.
+2. The [scheduled job](../backend/config/settings.py) starts at 14:00 UTC, or 22:00 Beijing time. Extraction and entity linking can run until 06:00 the next morning in Beijing. **立即运行** is disabled during the day and dispatches up to five file versions per manual run at night. Select **刷新** if the page stayed open across the boundary.
+3. Chat gets priority. At closing time the worker interrupts only the model connection owned by that graph job. The next run rechecks access, source, parse artifact, model and prompt before resuming unfinished batches. Temporary records expire after three days without revalidation. Expired batches require recomputation.
+4. Deleting or globally blocking a source interrupts extraction across its versions and clears temporary batches. Deletion appears as **已取消** and a global block reports a source change. Hiding a file or excluding it from personal Q&A leaves shared extraction intact.
+
+Upgrade `web`, `worker`, `graph` and `scheduler` together using the same application image in step 9. To stop the scheduled scan alone, set `MCP_RAG_GRAPH_NIGHTLY_ENABLED: "0"` for those four services in a Compose override outside the repository and recreate the services. To stop extraction as well, deactivate the graph model in model management.
+
 <a id="capacity"></a>
 
 ## 7. Tune for the available memory
@@ -219,11 +232,16 @@ The [historical DGX runs](../README_EN.md#dgx) used their own inference configur
 | Component | Starting point | How to adjust |
 | --- | --- | --- |
 | Application | One web process, two concurrent Q&A slots and one graph extraction slot | Set `MRA_QA_SLOTS` and `MRA_GRAPH_SLOTS`, then run `docker compose up -d` |
+| Background parallel work | Hold back extra work when Linux reports 15 GiB available or less, or when chat is queued or running | Set `MRA_PIPELINE_RESERVE_GIB` to a positive integer in the local Compose environment. It maps to `MCP_RAG_PIPELINE_RESERVE_GIB` in the app. Raising it makes background work yield earlier |
 | Inference | Two chat slots sharing a 32,768-token allocation, 16,384 each. One slot per embedding and reranking service | Change `--parallel` and `--ctx-size` in the [model overlay](../deploy/compose.models.yaml). When reused, chat also handles classification and graph requests |
 | Background tasks | One single-slot worker per queue and one Beat process | Keep resource sampling independent. Observe memory and queue depth before raising concurrency |
 | Uploads | 512 MiB per file, 5 GiB per user, 100 GiB each for the workspace and library | Change the byte limits in [compose.yaml](../compose.yaml). Quotas reserve no disk. Parsers may impose separate limits |
 
 Use `free -h` for host memory and `docker compose stats --no-stream` for process groups. Use total available memory on a unified-memory system. Load chat first, then add embedding, reranking and OCR. Reduce concurrency or context length when memory runs low, or choose a smaller quantized model. Latency depends on hardware and workload.
+
+**Memory threshold.** The 15 GiB threshold controls when extra work can start. In-flight jobs, basic OCR and serial processing can still proceed. Available memory can dip below the threshold at peak load. Count shared CPU and GPU memory only once on a DGX.
+
+**Document embeddings.** [Precomputation](../backend/retrieval/embedding_cache.py) prepares windows of 64 chunks and submits one inference batch at a time. For larger jobs the CPU can prepare the next window and write the previous cache entries while the model runs. This requires a separate batch-capable writer, PostgreSQL autocommit and an idle foreground. Transactions, document row-level security, an explicit execution connection or an execution guard keep the process serial. The general model setup in step 4 does not automatically reproduce the GPU batching used in the [isolated comparisons](../README_EN.md#benchmarks).
 
 **Long answers and timeouts.** By default the workspace leaves output length to the inference service and imposes no overall generation deadline. Context size, provider settings and proxy timeouts still apply. For a cut-off answer, check the provider's finish reason and the proxy's streaming settings. Increasing a quota does not expand the model context. Parsing and retrieval retain separate timeouts.
 

@@ -12,7 +12,8 @@ from django.core import signing
 from django.db import transaction
 from django.utils import timezone
 
-from documents.models import DocumentVersion
+from documents.models import Document, DocumentVersion
+from . import window
 from .models import GraphBatchReceipt, GraphExtraction
 
 _SALT = 'knowledge_graph.accepted-batch.v1'
@@ -61,15 +62,18 @@ def relocate(result, source, target):
     return BatchResult(([current(entry) for entry in entities], [current(entry) for entry in relations], dropped))
 
 
-def restore_batches(record, pending, *, previous_stamp=None):
+def restore_batches(record, pending, *, previous_stamp=None, renew_access=None):
     saved = {}
-    rows = GraphBatchReceipt.objects.filter(extraction=record, updated_at__gte=timezone.now() - _LIFETIME)
-    for number, payload in rows.values_list('number', 'payload').iterator():
+    renew = []
+    now = timezone.now()
+    rows = GraphBatchReceipt.objects.filter(extraction=record, updated_at__gte=now - _LIFETIME)
+    for row in rows.iterator():
+        number = row.number
         if number not in pending:
             continue
         batch, stamp = pending[number]
         try:
-            data = signing.loads(payload, salt=_SALT, max_age=_LIFETIME, fallback_keys=[])
+            data = signing.loads(row.payload, salt=_SALT, max_age=_LIFETIME, fallback_keys=[])
             if data['stamp'] != stamp and (
                     previous_stamp is None or data['stamp'] != previous_stamp(number, batch)):
                 continue
@@ -79,6 +83,20 @@ def restore_batches(record, pending, *, previous_stamp=None):
             saved[number] = (BatchResult((entities, relations, data['dropped'])), data['usage'])
         except (signing.BadSignature, ValueError, KeyError, TypeError, IndexError):
             continue
+        if renew_access is not None and row.updated_at <= now - timedelta(days=1):
+            # Only renew data authenticated against this pass's exact inputs.
+            # Abandoned, expired and mismatched receipts still expire after 3 days.
+            row.payload = signing.dumps(data, salt=_SALT)
+            row.updated_at = now
+            renew.append(row)
+    for offset in range(0, len(renew), 100):
+        window.require_open()
+        with transaction.atomic():
+            renew_access.check(lock=True)
+            if not lock_source(record) or not _lock_claim(record):
+                raise window.Deferred('graph_stopped')
+            GraphBatchReceipt.objects.filter(extraction=record).bulk_update(
+                renew[offset:offset + 100], ['payload', 'updated_at'])
     return saved
 
 
@@ -99,8 +117,7 @@ def save_batch(record, number, batch, stamp, result, usage, *, access=None):
             access.check(lock=True)
         if not lock_source(record):
             return False
-        if not GraphExtraction.objects.select_for_update().filter(
-                pk=record.pk, started_at=record.started_at, status=GraphExtraction.Status.RUNNING).exists():
+        if not _lock_claim(record):
             return False
         GraphBatchReceipt.objects.bulk_create(
             [GraphBatchReceipt(extraction=record, number=number, payload=payload)],
@@ -108,11 +125,23 @@ def save_batch(record, number, batch, stamp, result, usage, *, access=None):
         return True
 
 
+def _lock_claim(record):
+    return GraphExtraction.objects.select_for_update().filter(
+        pk=record.pk, started_at=record.started_at, status=GraphExtraction.Status.RUNNING).exists()
+
+
+def lock_document(document_id):
+    return Document.objects.select_for_update().filter(
+        pk=document_id, globally_blocked=False, workspace_deleted_at__isnull=True).only('pk').first() is not None
+
+
 def lock_source(record):
+    if not lock_document(record.version.document_id):
+        return False
     # Keep the selected PK. exists() replaces it with a constant and Django
     # can lose FOR UPDATE OF the document table on the nullable deletion join.
     return DocumentVersion.objects.select_for_update(of=('self',)).filter(
-        pk=record.version_id, status='searchable', sha256=record.version.sha256,
+        pk=record.version_id, document_id=record.version.document_id, status='searchable', sha256=record.version.sha256,
         deletion_request__isnull=True).only('pk').first() is not None
 
 

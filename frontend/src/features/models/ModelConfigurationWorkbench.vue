@@ -41,7 +41,7 @@ const purposeNote: Record<ModelPurpose, string> = {
   chat: '填写 API 地址与 Key，点击「获取并选择模型」弹出列表批量勾选；选中的都会验证开放并出现在聊天模型菜单中。',
   embedding: '',
   classification: '用于上传后的自动归属分类；未启用时沿用对话模型。',
-  graph: '文件发布后立即抽取实体、别名与关系，每晚合并重复实体；文件内容会发送到该模型，停用即停止抽取。',
+  graph: '北京时间 22:00 至次日 06:00 抽取实体、别名与关系，合并重复实体。文件内容会发送到该模型，停用后停止抽取。',
   rerank: '检索时对候选证据重新排序，只把最相关的若干条交给对话模型；未启用时按混合检索原顺序。',
 }
 const purposeTag: Record<ModelPurpose, string> = {

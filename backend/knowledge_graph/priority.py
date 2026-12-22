@@ -1,20 +1,16 @@
 """Admit a graph request only when no interactive request owns the model."""
 from datetime import timedelta
 from threading import Event, Lock
-from time import monotonic
 
 from django.db import DatabaseError, connection, transaction
 from django.db.models import Exists, OuterRef, Q
 from django.db.models.functions import Now
 
+from model_gateway.gateway import GenerationStop
+from .window import Deferred, require_open
 
 POLL_SECONDS = 1
-MAX_WAIT_SECONDS = 15 * 60
 MAX_PROBE_FAILURES = 3
-
-
-class Deferred(Exception):
-    """Leave the last published graph intact and let the nightly scan retry."""
 
 
 def foreground_active():
@@ -51,9 +47,9 @@ def foreground_active():
 def wait_for_foreground(stop=None):
     """Keep the same batch in memory while waiting, never sleep in a probe transaction."""
     stop = stop if stop is not None else Event()
-    deadline = monotonic() + MAX_WAIT_SECONDS
     errors = 0
     while not stop.is_set():
+        require_open()
         try:
             busy = foreground_active()
         except DatabaseError:
@@ -64,10 +60,9 @@ def wait_for_foreground(stop=None):
             errors = 0
             if not busy and not stop.is_set():
                 return
-        remaining = deadline - monotonic()
-        if remaining <= 0:
-            raise Deferred('foreground_busy')
-        stop.wait(min(POLL_SECONDS, remaining))
+        # A single nightly dispatch must survive long interactive sessions.
+        # No model connection is open here. The wall clock and owner can stop us.
+        stop.wait(POLL_SECONDS)
     raise Deferred('graph_stopped')
 
 
@@ -76,13 +71,14 @@ class GraphGate:
 
     def __init__(self, *, access=None):
         self.access = access
-        self.stop = Event()
+        self.stop = GenerationStop()
         self.lock = Lock()
 
     def wait(self):
         with self.lock:
             try:
                 wait_for_foreground(self.stop)
+                require_open()
             except Deferred:
                 self.stop.set()
                 raise

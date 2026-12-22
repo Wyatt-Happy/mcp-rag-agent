@@ -2,6 +2,7 @@
 import hashlib
 import json
 
+from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
@@ -68,6 +69,9 @@ def moderate_document(actor, document_id, *, action, reason, expected_revision, 
         document.globally_blocked = blocked
         document.workspace_revision += 1
         document.save(update_fields=['globally_blocked', 'workspace_revision'])
+    if blocked and settings.MCP_RAG_KNOWLEDGE_GRAPH_ENABLED:
+        from knowledge_graph.deletion import stop_document_extractions
+        stop_document_extractions(document)
     response = {'document_id': document.pk, 'action': action,
         'globally_blocked': document.globally_blocked, 'revision': document.workspace_revision}
     if action == 'delete':

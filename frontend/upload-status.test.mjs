@@ -136,7 +136,7 @@ test('live indexing keeps polling and a missing page stays an explicit failure',
 test('graph sync polls only active work, backs off, and refreshes once when the page returns', async t => {
   const GraphSync = (await import(await load(new URL('./src/features/knowledgeGraph/GraphSyncAdministration.vue', import.meta.url)))).default
   const saved = new Map(['window', 'document', 'fetch'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]))
-  let app, draw, calls = 0, active = false, release
+  let app, draw, calls = 0, active = false, release, windowOpen = false
   t.after(() => { app?.unmount(); for (const [key, descriptor] of saved) { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete globalThis[key] } })
   const timers = new Map(); let sequence = 0
   globalThis.document = Object.assign(new EventTarget(), { visibilityState: 'visible' })
@@ -145,7 +145,9 @@ test('graph sync polls only active work, backs off, and refreshes once when the 
     clearTimeout(id) { timers.delete(id) },
   })
   const response = () => ({ model: { profile_id: 1, model: 'graph' }, nightly_enabled: true, machine_ready: true,
-    schedule: '02:17', pending_versions: 0, recent: active ? [{ id: 1, document_name: 'source.pdf', status: 'running' }] : [], linking: [] })
+    schedule: '22:00–06:00 Asia/Shanghai', window_open: windowOpen, pending_versions: 0,
+    recent: [{ id: 1, document_name: 'source.pdf', status: active ? 'running' : 'paused',
+      error: active ? '' : 'quiet_window_closed' }], linking: [] })
   globalThis.fetch = async url => {
     calls++
     if (url.endsWith('/run/')) { active = true; return { status: 202, json: async () => ({ status: 'queued' }) } }
@@ -163,6 +165,15 @@ test('graph sync polls only active work, backs off, and refreshes once when the 
   }
   await settle()
   assert.equal(timers.size, 0, 'An idle page does not poll')
+  assert.equal(button('立即运行').props.disabled, true)
+  const visible = node => typeof node === 'string' ? node : Array.isArray(node) ? node.map(visible).join('') : node ? visible(node.children) : ''
+  const idle = visible(draw({}, []))
+  assert.match(idle, /已暂停/)
+  assert.match(idle, /22:00/)
+  assert.doesNotMatch(idle, /立即抽取图谱|quiet_window_closed|02:17/)
+  windowOpen = true
+  await button('刷新').props.onClick(); await settle()
+  assert.equal(button('立即运行').props.disabled, false)
   await button('立即运行').props.onClick(); await settle()
   assert.deepEqual([...timers.values()].map(timer => timer.delay), [4000])
   const [id, timer] = [...timers.entries()][0]; timers.delete(id); timer.callback(); await settle()

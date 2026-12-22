@@ -877,6 +877,10 @@ def _parse_file(version, parser, *, task_id=0, attempt=0, limits=None, config=No
                     digest.update(data)
             request['input_sha256'] = digest.hexdigest()
             child_limits['input_bytes'] = max(child_limits['input_bytes'], snapshot.stat().st_size)
+        if parser == 'text' and PurePosixPath(version.document.name).suffix.lower() == '.txt':
+            from .txt_batch import allow_batch
+            if allow_batch(config, version.size):
+                request['txt_batch'] = True
         child_limits['wall_seconds'] = _remaining_parse_seconds(deadline)
         result = run_bounded_command(
             [sys.executable, '-I', str(Path(__file__).with_name('child.py')),
@@ -1269,8 +1273,7 @@ def _prepare_mineru_input(snapshot, root, request, limits, allowed, task_id, att
                 return result_bytes
 
             from .pipeline_pressure import interactive_busy
-            results = ordered_parts(parts, run_part, parallel=parallel,
-                                    busy=interactive_busy if local_raster else None)
+            results = ordered_parts(parts, run_part, parallel=parallel, busy=interactive_busy)
         else:
             submission_started = True
             results.append(client.parse(

@@ -7,6 +7,7 @@ from threading import Thread
 from unittest.mock import call, patch
 
 from cryptography.fernet import Fernet
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.test import Client, TestCase, override_settings
 
@@ -86,9 +87,13 @@ class WorkspaceStartupTests(TestCase):
         files = self.client.get('/api/documents/?view=visible').json()
         self.assertEqual(files['results'], [])
         self.assertFalse(files['has_next'])
-        graph = self.client.get('/api/knowledge-graph/').json()
-        self.assertEqual(graph['nodes'], [])
-        self.assertEqual(graph['edges'], [])
+        graph = self.client.get('/api/knowledge-graph/')
+        if settings.MCP_RAG_KNOWLEDGE_GRAPH_ENABLED:
+            self.assertEqual(graph.json()['nodes'], [])
+            self.assertEqual(graph.json()['edges'], [])
+        else:
+            self.assertEqual(graph.status_code, 404)
+            self.assertEqual(self.client.get('/api/management/graph-sync/').status_code, 404)
         policy = self.client.get('/api/documents/upload-policy/', HTTP_X_UPLOAD_OWNER=str(owner_id)).json()
         self.assertEqual(policy['upload_scope'], 'automatic')
         self.assertTrue(policy['can_upload'])
@@ -250,8 +255,14 @@ class WorkspaceStartupTests(TestCase):
         with patch('socket.socket.connect', side_effect=AssertionError('Unexpected outbound connection')) as connect:
             self.install()
             self.login()
-            for purpose in ('chat', 'classification', 'embedding', 'rerank', 'graph'):
+            purposes = {'chat', 'classification', 'embedding', 'rerank'}
+            if settings.MCP_RAG_KNOWLEDGE_GRAPH_ENABLED:
+                purposes.add('graph')
+            else:
+                self.assertEqual(self.client.get(url, {'purpose': 'graph'}).status_code, 400)
+            for purpose in sorted(purposes):
                 catalog = self.client.get(url, {'purpose': purpose}).json()
+                self.assertEqual(set(catalog['activation_purposes']), purposes)
                 self.assertFalse(catalog['current'].get('endpoint'))
                 self.assertEqual(catalog['results'], [])
             refused = self.post(url + 'test/', {'endpoint': 'https://unlisted.invalid/v1', 'api_key': ''})

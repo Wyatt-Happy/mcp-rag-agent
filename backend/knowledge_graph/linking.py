@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging
 import re
+from concurrent.futures import wait
 
 from django.core.cache import caches
 from django.db import transaction
@@ -18,14 +19,16 @@ from django.utils import timezone
 from redis.exceptions import RedisError
 
 from agent_runtime.diagnostics import Fault, report_failure
+from documents.models import DocumentVersion
 from knowledge_bases.models import KnowledgeBase
-from . import priority
+from . import priority, window
 from .admission import Invalidated
 from .candidates import facts_with_current_source
 from .extraction import SYSTEM, _call_model, _no_duplicates
 from .models import Alias, Entity, GraphLinking, RelationEvidence, ReviewStatus
 from .clause_identity import same_clause_scope
 from .proofs import verified_facts
+from .workers import BatchWorkers
 
 PROMPT_VERSION = 'graph-link-v1'
 BATCH_ENTITIES = 150
@@ -48,7 +51,7 @@ def _unchanged(key, *, remember=False):
     return False
 
 
-def _entities(library_id, ids=None):
+def _entities(library_id, ids=None, *, sources=None):
     aliases = facts_with_current_source(Alias.objects).filter(
         entity__knowledge_base_id=library_id, entity__redirect_to__isnull=True,
         source_version__document__knowledge_base_id=F('entity__knowledge_base_id'),
@@ -61,6 +64,8 @@ def _entities(library_id, ids=None):
         _, _, names = entries.setdefault(item.entity_id, (item.entity_id, item.entity.entity_type, []))
         if item.name not in names and len(names) < MAX_NAMES:
             names.append(item.name)
+            if sources is not None:
+                sources.add(item.source_version_id)
     return sorted(entries.values(), key=lambda row: (row[1], row[2][0].casefold(), row[0]))[:MAX_ENTITIES]
 
 
@@ -152,9 +157,42 @@ def _apply(library_id, batch, groups, *, access=None):
         if access is not None:
             access.check(lock=True)
         KnowledgeBase.objects.select_for_update().only('pk').get(pk=library_id)
+        window.require_open()
         if _entities(library_id, [entry[0] for entry in batch]) != batch:
             return 0
-        return sum(_merge_locked(library_id, keep, duplicates) for keep, duplicates in groups)
+        merged = 0
+        for keep, duplicates in groups:
+            window.require_open()
+            merged += _merge_locked(library_id, keep, duplicates)
+        window.require_open()
+        return merged
+
+
+def _link_request(client, prompt, access, sources):
+    """Keep the polling connection in the coordinator, never in the HTTP reader."""
+    gate = priority.GraphGate(access=access)
+
+    def request():
+        with gate.stop.bind():
+            window.require_open()
+            return _call_model(client, prompt)
+
+    def check():
+        window.require_open()
+        access.check()
+        visible = DocumentVersion.objects.filter(pk__in=sources, status='searchable', deletion_request__isnull=True,
+            document__globally_blocked=False, document__workspace_deleted_at__isnull=True)
+        if not sources or visible.count() != len(sources):
+            raise Invalidated('source_changed')
+
+    check()
+    with BatchWorkers(1, gate.stop) as pool:
+        future = pool.submit(request)
+        while True:
+            done, _ = wait([future], timeout=priority.POLL_SECONDS)
+            check()
+            if done:
+                return future.result()
 
 
 def link_entities(client, *, profile_id, model_name, library_ids, access=None):
@@ -163,8 +201,10 @@ def link_entities(client, *, profile_id, model_name, library_ids, access=None):
     merged = 0
     try:
         for library_id in library_ids:
+            window.require_open()
             entities = _entities(library_id)
             for start in range(0, len(entities), BATCH_ENTITIES):
+                window.require_open()
                 batch = entities[start:start + BATCH_ENTITIES]
                 if len(batch) < 2:
                     continue
@@ -174,13 +214,15 @@ def link_entities(client, *, profile_id, model_name, library_ids, access=None):
                 if _unchanged(key):
                     continue
                 priority.wait_for_foreground()
-                if _entities(library_id, [entry[0] for entry in batch]) != batch:
+                sources = set()
+                if _entities(library_id, [entry[0] for entry in batch], sources=sources) != batch:
                     continue
+                window.require_open()
                 if access is not None:
-                    access.check()
-                text, _ = _call_model(client, prompt)
-                if access is not None:
-                    access.check()
+                    text, _ = _link_request(client, prompt, access, sources)
+                else:
+                    text, _ = _call_model(client, prompt)
+                window.require_open()
                 proposed = _proposal(text)
                 if not proposed:
                     _unchanged(key, remember=True)

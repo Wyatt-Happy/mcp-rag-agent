@@ -34,6 +34,7 @@ def guard_graph_governance(user):
 def current_sources():
     return ContentChunk.objects.filter(
         version__status='searchable', is_current=True,
+        version__document__workspace_deleted_at__isnull=True, version__document__globally_blocked=False,
         version__deletion_request__isnull=True,
         parse_artifact__source_sha256=F('version__sha256'),
         parse_artifact__task__version_id=F('version_id'),
@@ -60,7 +61,9 @@ def facts_with_current_source(query):
     # version once a newer searchable version is published. A withdrawn
     # replacement does not supersede the last published evidence.
     if query.model in (Alias, RelationEvidence):
-        query = query.filter(source_version__deletion_request__isnull=True)
+        query = query.filter(source_version__deletion_request__isnull=True).filter(
+            Q(source_version__isnull=True) | Q(source_version__document__globally_blocked=False,
+                                              source_version__document__workspace_deleted_at__isnull=True))
         newer_searchable = DocumentVersion.objects.filter(
             document_id=OuterRef('source_version__document_id'),
             version__gt=OuterRef('source_version__version'),

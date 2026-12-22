@@ -7,18 +7,21 @@ type Run = { id: number; version_id: number; document_name: string; model: strin
   chunks: number; entities: number; aliases: number; relations: number; dropped: number
   started_at: string; finished_at: string | null }
 type Status = { model: { profile_id: number; model: string } | null; nightly_enabled: boolean; machine_ready: boolean
-  schedule: string; pending_versions: number | null; recent: Run[]
+  schedule: string; window_open: boolean; pending_versions: number | null; recent: Run[]
   linking: { id: number; model: string; status: string; merged: number; error: string; finished_at: string | null }[] }
 
 const props = defineProps<{ getCsrf: () => Promise<Record<string, string>> }>()
 const emit = defineEmits<{ 'identity-expired': [] }>()
 const status = ref<Status | null>(null)
 const error = ref(''), notice = ref(''), busy = ref(false), reading = ref(false)
-const labels: Record<string, string> = { running: '进行中', succeeded: '已完成', failed: '失败', superseded: '已被新抽取取代' }
+const labels: Record<string, string> = { running: '进行中', succeeded: '已完成', failed: '失败', superseded: '已被新抽取取代',
+  paused: '已暂停', cancelled: '已取消' }
 const errors: Record<string, string> = { invalid_model_response: '模型输出格式不符', model_unavailable: '模型暂不可用',
-  source_changed: '文件在抽取期间已变化' }
+  source_changed: '文件在抽取期间已变化', source_deleted: '原件已删除', operator_cancelled: '已手动取消',
+  quiet_window_closed: '等待夜间续跑', graph_stopped: '等待夜间续跑', foreground_busy: '优先处理问答',
+  foreground_unknown: '等待确认问答状态' }
 // Display-only badge tones for run states.
-const tones: Record<string, string> = { running: 'blue', succeeded: 'green', failed: 'red', superseded: '' }
+const tones: Record<string, string> = { running: 'blue', succeeded: 'green', failed: 'red', superseded: '', paused: 'amber' }
 let alive = true
 let timer: number | null = null, transport: AbortController | null = null
 let unchangedPolls = 0, lastProjection = '', queuedReads = 0
@@ -52,10 +55,12 @@ async function run() {
   busy.value = true; error.value = ''; notice.value = ''
   try {
     const headers = await props.getCsrf()
-    await managementRequest('/api/management/graph-sync/run/', current, expired, { method: 'POST', headers }, [202])
+    const result = await managementRequest('/api/management/graph-sync/run/', current, expired,
+      { method: 'POST', headers }, [202]) as { status: string }
     if (!alive) return
-    notice.value = '已提交抽取任务，最多处理 5 个文件；处理期间状态会自动更新。'
-    queuedReads = 4; pause()
+    notice.value = result.status === 'deferred' ? '当前不在夜间运行时段。' : '已提交抽取任务，最多处理 5 个文件。'
+    queuedReads = result.status === 'deferred' ? 0 : 4
+    pause()
     await refresh()
   } catch (failure) {
     if (alive) error.value = failure instanceof Error && failure.name === 'ManagementHTTP409'
@@ -76,7 +81,7 @@ onBeforeUnmount(() => { alive = false; pause(); document.removeEventListener('vi
       <div class="graph-sync-main">
         <section class="graph-sync-card" aria-labelledby="graph-sync-status-heading">
           <div class="graph-sync-identity"><span class="graph-sync-icon"><UiIcon name="graph" /></span><div><h2 id="graph-sync-status-heading">图谱同步状态</h2><small>文件发布 → 图谱抽取 → 每晚合并重复实体</small></div></div>
-          <p class="muted graph-sync-note">文件发布后由「模型配置」中的图谱抽取模型立即抽取图谱（不占用问答模型）；每晚 {{ status?.schedule || '02:17' }} 补抽遗漏文件并合并重复实体（别名链接），无需人工审核。抽取时文件内容会发送到该模型。</p>
+          <p class="muted graph-sync-note">图谱仅在北京时间 22:00 至次日 06:00 运行，白天暂停并保留已核验的批次。抽取时文件内容会发送到已配置的图谱模型。</p>
           <dl v-if="status" class="graph-sync-facts">
             <dt>图谱抽取模型</dt><dd><span class="ws-badge" :class="status.model ? 'green' : 'amber'">{{ status.model ? status.model.model : '未启用' }}</span></dd>
             <dt>每晚自动运行</dt><dd>{{ status.nightly_enabled ? '已开启' : '未开启' }}{{ status.machine_ready ? '' : '（抽取机器身份未开通）' }}</dd>
@@ -99,10 +104,10 @@ onBeforeUnmount(() => { alive = false; pause(); document.removeEventListener('vi
         <div class="graph-sync-heading"><h2 id="graph-sync-summary-heading">执行概况</h2><button type="button" class="ws-icon-button" aria-label="刷新" title="刷新" :disabled="busy || reading" @click="refresh()"><UiIcon name="refresh" /></button></div>
         <dl v-if="status" class="graph-sync-facts">
           <dt>待抽取文件</dt><dd>{{ status.pending_versions ?? '—' }}</dd>
-          <dt>补抽时间</dt><dd>每晚 {{ status.schedule }}</dd>
+          <dt>运行时段</dt><dd>{{ status.schedule }}</dd>
           <dt>最近别名链接</dt><dd>{{ status.linking[0] ? `${labels[status.linking[0].status] || status.linking[0].status} · 合并 ${status.linking[0].merged} 个重复实体 · ${time(status.linking[0].finished_at)}` : '尚未运行' }}</dd>
         </dl>
-        <div class="graph-sync-run"><button type="button" class="primary" :disabled="busy || !status?.model || !status?.machine_ready" @click="run">立即运行</button></div>
+        <div class="graph-sync-run"><button type="button" class="primary" :disabled="busy || !status?.model || !status?.machine_ready || !status.window_open" @click="run">立即运行</button></div>
       </aside>
     </div>
   </section>

@@ -31,6 +31,8 @@
 
 **MCP RAG Agent** brings document search, streamed answers and an interactive knowledge graph into one workspace. Start with a browser demo or run the full stack on one machine. You create the administrator, choose the models and control which files each user can search.
 
+**[v0.5 · First full performance tuning release](https://github.com/Wyatt-Happy/mcp-rag-agent/releases/tag/v0.5)** · [Measurements and limits](#benchmarks) · [128 GB deployment](docs/DEPLOY_128GB_EN.md)
+
 <a id="preview"></a>
 
 ## 📸 Live Screenshots
@@ -158,6 +160,47 @@ flowchart LR
 
 Reopen a long answer to inspect its final citation. Follow-up questions recheck access to the sources. If a connection drops during a file inventory, an eligible run resumes at the first undelivered batch. Try the [file-by-file example](docs/DEPLOY_128GB_EN.md#inventory) on your instance.
 
+<a id="benchmarks"></a>
+
+## v0.5 from upload to the first verified answer
+
+**December 22, 2026 · Isolated comparisons using the same underlying implementation.** The runs used synthetic inputs. The GitHub release package was not benchmarked separately. On one DGX Spark, the optimized version reached Q&A readiness sooner in all four pairs. Once answer generation was included, it was faster in two pairs and slower in two.
+
+| Deployment | Total runs | Upload to Q&A readiness | Upload to first complete, correct answer with a verified citation |
+| --- | ---: | ---: | ---: |
+| DGX Spark with a separate app, database and index on the same host | 8 | 15.98 → 15.03 s | 31.81 → 31.06 s |
+| Windows application calling models on a separate DGX | 4 | 46.13 → 41.80 s | 76.30 → 68.88 s |
+
+Both timers started at upload session creation. Each column shows baseline and optimized medians with the order alternating across pairs. Each run used the same 135,232-byte TXT, producing 1,100 chunks of up to 128 tokens with a 12-token overlap. It took 69 document embedding requests per run, and BGE scored 100 candidate pairs. All 12 answers returned the unique calibration code. History and citation previews pointed to the same passage. The lowest available unified memory across 321 samples on the single DGX was 44.45 GiB.
+
+The Django test client exercised upload and Q&A with a fixed classification response, synchronous background tasks and real PostgreSQL, Milvus, EmbeddingGemma, BGE and Bonsai services. Timings include test forwarding overhead and exclude browser rendering, public internet transit, production queue waits and OCR. Use the [single-host guide](docs/DEPLOY_128GB_EN.md) to check readiness and citations with your files.
+
+### Where the time went
+
+[Embedding precomputation](backend/retrieval/embedding_cache.py) keeps one document batch in flight. When conditions allow, the CPU prepares the next window and writes the previous one to the cache during inference. Resolving [parents from the same version and parse artifact](backend/retrieval/services.py) makes the input match the text used at publication. Live retrieval still uses only visible, current sources.
+
+| DGX Spark indexing scenario | Median from the start of precomputation to index publication | GPU requests |
+| --- | ---: | ---: |
+| Parent chunks already visible | 8.021 → 7.537 s | 48 → 48 |
+| 660 child chunks relying on staged parents | 14.165 → 7.554 s | 96 → 48 |
+
+Each scenario used four alternating pairs, the same GPU embedding service and isolated PostgreSQL and Milvus instances. Each run had 768 synthetic chunks and 680 distinct final model inputs. In the second scenario, avoiding 660 repeated computations cut indexing time by **46.7%**. All 16 runs checked source locations, index readback and exclusion after access revocation. The minimum paired cosine similarity across BF16 batching changes was 0.999937. This table covers indexing alone.
+
+[Short TXT paragraphs](backend/ingestion/txt_batch.py) qualify for batching with a pinned tokenizer, no parent chunk size, at least 128 KiB of input, two available CPU cores and an idle foreground. Two threads handle batches of up to 128 short units or 128 KiB. Tables and long paragraphs retain the original algorithm. The parent process checks source spans. Windows measurements used the same 128-token chunks and 12-token overlap, with four alternating pairs per sample.
+
+| Synthetic TXT | Median parsing and verification time | Chunks |
+| --- | ---: | ---: |
+| 128 KiB | 2.354 → 2.302 s | 543 |
+| 411,779 bytes | 2.996 → 2.766 s | 1,697 |
+
+Source ranges, order and risk flags matched for both files. The tables cover overlapping intervals, so their savings cannot be added.
+
+### When the graph updates
+
+[Graph extraction and entity linking](backend/knowledge_graph/window.py) run from **22:00 to 06:00 Beijing time**. Administration distinguishes pauses, cancellations and failures. A paused job can reuse verified batches after checking inputs and access again. Deleting or globally blocking a source interrupts extraction across its versions and clears temporary batches. Hiding a file for one user leaves shared processing intact. [See scheduling and recovery](docs/DEPLOY_128GB_EN.md#graph-window).
+
+**Experimental scope.** Splitting Excel by sheet, increasing Word and PDF parallelism and overlapping Milvus writes with readback showed no consistent gains. The simplified graph protocol missed relationships across passages or reversed their direction and remains outside the default path.
+
 <a id="dgx"></a>
 
 ## DGX Spark deployment and tuning
@@ -186,7 +229,7 @@ The sample did not isolate embedding memory. These figures are observations, and
 
 ### Keeping interactive work responsive
 
-- **Give chat priority.** The [load check](backend/ingestion/pipeline_pressure.py) samples at most once a second. Queued or running chat, or less than 10 GiB available on Linux, cuts [local image preparation](backend/ingestion/services.py) from up to 12 processes to 4. [OCR scheduling](backend/ingestion/ocr_pipeline.py) admits one outstanding part instead of two, lets existing work finish and [pauses vector precomputation](backend/ingestion/docx_warm.py).
+- **Give chat priority.** The [load check](backend/ingestion/pipeline_pressure.py) samples at most once a second. Queued or running chat or Linux `MemAvailable` at or below **15 GiB** holds back optional parallel work. [Local image preparation](backend/ingestion/services.py) drops from up to 12 processes to 4. [OCR scheduling](backend/ingestion/ocr_pipeline.py) admits one outstanding part instead of two, lets existing work finish and [pauses vector precomputation](backend/ingestion/docx_warm.py). Set `MRA_PIPELINE_RESERVE_GIB` in Compose to adjust the threshold. Actual headroom during peaks depends on the workload.
 - **Overlap work, publish once.** On a warm, isolated instance a 365.2 MiB illustrated DOCX took **15.08 seconds** from the first server-side part to receipt confirmation. Deduplication reduced 1,651 image occurrences to 1,335 images in seven batches, preserving each source position. OCR took about 28 min 28 s while text and vectors progressed in parallel. By the end of parsing, 29,416 vectors had been precomputed. The index contained 45,333 chunks at readiness, **34 min 22 s** from the first part, excluding client internet transit.
 - **Follow the evidence.** In one read-only December 14 check, Milvus returned 100 candidates. BGE scored batches of 64 and 36, 16 passages reached the generator, and all seven citations passed source, version and permission checks. One trace illustrates the path and cannot estimate overall accuracy.
 

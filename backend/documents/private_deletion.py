@@ -2,6 +2,7 @@
 import hashlib
 import json
 
+from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
@@ -70,6 +71,9 @@ def delete_private_original(actor, document_id, *, expected_revision, idempotenc
     document.globally_blocked = True
     document.workspace_revision += 1
     document.save(update_fields=['workspace_deleted_at', 'globally_blocked', 'workspace_revision'])
+    if settings.MCP_RAG_KNOWLEDGE_GRAPH_ENABLED:
+        from knowledge_graph.deletion import stop_document_extractions
+        stop_document_extractions(document)
     from .upload_group_sharing import cancel_pending_for_document
     cancel_pending_for_document(document, subject)
     response = {'document_id': document.pk, 'status': 'deleted',

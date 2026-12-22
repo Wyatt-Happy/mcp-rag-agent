@@ -208,8 +208,8 @@ def _matches_project_basis(user, version, project_ids, *, readable_version_ids=N
     )
 
 
-def _source_parent_rows(chunks):
-    """Fetch parent proof rows for one fresh scope, grouped by exact parse identity."""
+def _source_parent_rows(chunks, *, staged_artifacts=()):
+    """Resolve exact parents. Only prewarming can inspect a staged parse artifact."""
     parents = {}
     visited = set()
     for _ in range(_SOURCE_PARENT_DEPTH):
@@ -228,7 +228,13 @@ def _source_parent_rows(chunks):
             for (version_id, artifact_id, parser), parent_ids in groups.items():
                 scope |= Q(version_id=version_id, parse_artifact_id=artifact_id,
                            parser_version=parser, chunk_id__in=parent_ids)
-            rows = (ContentChunk.objects.filter(scope, is_current=True)
+            # During reparse the staged tree is still invisible. Its entire
+            # artifact will become current together. Legacy rows have no
+            # artifact identity and must always use the current-only rule.
+            visible = Q(is_current=True)
+            if staged_artifacts:
+                visible |= Q(parse_artifact_id__in=staged_artifacts)
+            rows = (ContentChunk.objects.filter(scope, visible)
                     .select_related('version__document').only(
                         'version_id', 'version__document__knowledge_base_id', 'parse_artifact_id',
                         'parser_version', 'chunk_id', 'parent_id', 'text', 'locator', 'content_kind',

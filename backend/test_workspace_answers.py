@@ -2,8 +2,10 @@
 import json
 from io import BytesIO
 from types import SimpleNamespace
+from unittest import skipUnless
 from unittest.mock import Mock, patch
 
+from django.conf import settings
 from django.core import signing
 from django.test import SimpleTestCase
 
@@ -12,7 +14,6 @@ from agent_runtime.execution import ExecutionSettings
 from agent_runtime.gateway import ModelGateway
 from conversation import file_inventory, turn_tasks
 from conversation.history import _memory_turn
-from knowledge_graph import batch_receipts
 from model_gateway.gateway import HTTPModelClient
 
 
@@ -107,12 +108,16 @@ class WorkspaceAnswerTests(SimpleTestCase):
                 self.assertEqual('max_tokens' in payload, limit is not None)
                 self.assertEqual(payload.get('max_tokens'), limit)
 
+    @skipUnless(settings.MCP_RAG_KNOWLEDGE_GRAPH_ENABLED, 'Graph is optional')
     def test_legacy_graph_batch_must_still_have_the_expected_signed_input(self):
+        from knowledge_graph import batch_receipts
+
         old = signing.dumps({'stamp': 'previous', 'entities': [], 'relations': [], 'dropped': 0, 'usage': {}},
                             salt=batch_receipts._SALT)
         with patch.object(batch_receipts.GraphBatchReceipt.objects, 'filter') as query:
-            rows = query.return_value.values_list.return_value
-            rows.iterator.return_value = [(1, old), (2, old + 'invalid'), (3, old)]
+            query.return_value.iterator.return_value = [
+                SimpleNamespace(number=n, payload=payload)
+                for n, payload in enumerate((old, old + 'invalid', old), 1)]
             pending = {i: ([], 'current') for i in (1, 2, 3)}
             self.assertEqual(batch_receipts.restore_batches(object(), pending), {})
             restored = batch_receipts.restore_batches(

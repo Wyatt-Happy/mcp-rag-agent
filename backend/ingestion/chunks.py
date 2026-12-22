@@ -338,8 +338,14 @@ def _make_source_chunks(source, text, locator, max_chars=2000, *, tokenizer=None
     if tokenizer is not None and not callable(tokenizer):
         raise ValueError("Tokenizer must be callable")
     units = []
-    for unit, is_table in _table_units(text):
-        if is_table:
+    source_units = _table_units(text)
+    batch = getattr(type(tokenizer), "batch_text_units", None)
+    prepared = (batch(tokenizer, source_units, max_chars) if callable(batch) and content_kind == "paragraph"
+                else ((unit, is_table, False) for unit, is_table in source_units))
+    for unit, is_table, fits in prepared:
+        if fits:
+            windows = [unit]
+        elif is_table:
             windows = _table_windows(unit, max_chars, tokenizer)
         elif content_kind.startswith("table"):
             windows = _row_group_windows(unit, max_chars, tokenizer)

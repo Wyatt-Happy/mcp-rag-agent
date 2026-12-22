@@ -11,7 +11,8 @@ import socket
 import ssl
 import urllib.error
 import urllib.request
-from contextlib import closing
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from itertools import chain
 from queue import Empty, Queue
@@ -461,6 +462,46 @@ class _StreamTransport:
             connection.close()
 
 
+_generation_stop = ContextVar('generation_stop', default=None)
+
+
+class GenerationStop(Event):
+    """Interrupt only native HTTP calls explicitly bound to this owner's lifetime."""
+
+    def __init__(self):
+        super().__init__()
+        self._guard = Lock()
+        self._active = set()
+
+    @contextmanager
+    def bind(self):
+        token = _generation_stop.set(self)
+        try:
+            yield
+        finally:
+            _generation_stop.reset(token)
+
+    @contextmanager
+    def transport(self):
+        with closing(_StreamTransport(native_generation=True)) as transport:
+            with self._guard:
+                if self.is_set():
+                    raise RuntimeError('model_stream_cancelled')
+                self._active.add(transport)
+            try:
+                yield transport
+            finally:
+                with self._guard:
+                    self._active.remove(transport)
+
+    def set(self):
+        with self._guard:
+            super().set()
+            active = tuple(self._active)
+        for transport in active:
+            transport.close()
+
+
 class _HTTPModelStream:
     """Demand-driven reader: poll permits auth checks during a silent upstream."""
 
@@ -637,7 +678,9 @@ class HTTPModelClient(_PrivateModelEndpoint):
         try:
             if max_tokens is None:
                 # urllib applies its connect timeout to headers and body as well.
-                with closing(_StreamTransport(native_generation=True)) as transport:
+                stop = _generation_stop.get()
+                scope = stop.transport() if stop is not None else closing(_StreamTransport(native_generation=True))
+                with scope as transport:
                     with self._request(payload, transport=transport, chat=chat) as response:
                         return response.read()
             with self._request(payload, chat=chat) as response:

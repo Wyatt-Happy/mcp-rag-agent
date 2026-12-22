@@ -1,23 +1,10 @@
 """Run graph extraction on the existing Celery runtime during the quiet window."""
-from datetime import timedelta
-from zoneinfo import ZoneInfo
-
 from celery import shared_task
 from django.conf import settings
-from django.utils.timezone import localtime, now
 
+from . import window
 from .extraction import _model_client, run_extraction
 from .admission import GraphAccess
-
-BEIJING = ZoneInfo('Asia/Shanghai')
-
-
-def _night_seconds_left():
-    beijing_now = localtime(now(), BEIJING)
-    close_at = beijing_now.replace(hour=6, minute=0, second=0, microsecond=0)
-    if beijing_now.hour >= 22:
-        close_at += timedelta(days=1)
-    return max(0, (close_at - beijing_now).total_seconds())
 
 
 def _machine():
@@ -29,7 +16,7 @@ def _machine():
 def extract_published(version_id):
     if settings.MCP_RAG_GRAPH_EXTRACT_SERVICE_ACCOUNT_ID is None:
         return {'enabled': False}
-    if not _night_seconds_left():
+    if not window.seconds_left():
         # The nightly source scan will pick up this file during the quiet window.
         return {'status': 'deferred', 'versions': 0}
     return run_extraction(**_machine(), version_ids=[version_id], max_versions=1)
@@ -39,13 +26,13 @@ def extract_published(version_id):
 def extract_nightly(max_versions=40):
     if settings.MCP_RAG_GRAPH_EXTRACT_SERVICE_ACCOUNT_ID is None:
         return {'enabled': False}
-    seconds_left = _night_seconds_left()
+    seconds_left = window.seconds_left()
     if not seconds_left:
         return {'status': 'deferred', 'versions': 0}
-    # Closing the quiet window only prevents claiming new files.
+    # The worker also checks the wall clock while waiting and during generation.
     summary = run_extraction(**_machine(), max_versions=max_versions,
                              budget_seconds=seconds_left)
-    if summary.get('status') in ('model_unbound', 'deferred') or not _night_seconds_left():
+    if summary.get('status') in ('model_unbound', 'deferred', 'budget_exhausted') or not window.seconds_left():
         return summary
     model = _model_client('graph')
     if model is not None:

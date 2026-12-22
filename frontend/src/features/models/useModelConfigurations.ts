@@ -425,7 +425,7 @@ export function useModelConfigurations(getCsrf: () => Promise<Record<string, str
       if (request !== epoch) return
       form.value.api_key = ''; form.value.profile_id = profile.id
       notice.value = requestedPurpose === 'embedding' ? ordinaryBindingNotice(requestedPurpose) || '已启用。相关旧索引等待重建，已发布文件和共享关系保留。'
-        : requestedPurpose === 'graph' ? '已启用。文件发布后即抽取知识图谱，文件内容会发送到该模型。'
+        : requestedPurpose === 'graph' ? '已启用。图谱抽取在北京时间 22:00 至次日 06:00 运行，文件内容会发送到该模型。'
         : requestedPurpose === 'rerank' ? '已启用。之后的检索会先经过该模型重新排序。'
         : requestedPurpose === 'classification' ? '已启用。之后上传的文件由该模型做内容初筛。'
         : mode === 'open' ? '已验证并开放，用户可在后续问答中选择。'

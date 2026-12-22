@@ -2,11 +2,31 @@
 from django.db import transaction
 import hashlib
 import json
-from django.db.models import Q
+from django.db.models import F, Q
+from django.db.models.functions import Greatest
 from django.utils import timezone
 from documents.models import DocumentVersion
 from knowledge_bases.models import KnowledgeBase
-from .models import Alias, Entity, EntityMerge, GraphBatchReceipt, GraphRetirement, GraphCandidate, RelationEvidence
+from .models import (Alias, Entity, EntityMerge, GraphBatchReceipt, GraphExtraction, GraphRetirement,
+                     GraphCandidate, RelationEvidence)
+from .window import PAUSE_REASONS
+
+
+def stop_document_extractions(document):
+    """Called under the workspace document lock. Keep published and audit history intact."""
+    if not transaction.get_connection().in_atomic_block or not document.globally_blocked:
+        raise ValueError('Graph cancellation requires a blocked document in the current transaction')
+    _stop_runs(GraphExtraction.objects.filter(version__document=document),
+               'source_deleted' if document.workspace_deleted_at else 'source_changed')
+
+
+def _stop_runs(runs, reason):
+    # A temporary block must not consume a retry. An operator cancellation stays permanent.
+    runs.filter(status=GraphExtraction.Status.RUNNING).update(
+        status=GraphExtraction.Status.FAILED, finished_at=timezone.now(), error=reason,
+        attempts=Greatest(F('attempts') - 1, 0))
+    runs.filter(status=GraphExtraction.Status.FAILED, error__in=PAUSE_REASONS).update(error=reason)
+    GraphBatchReceipt.objects.filter(extraction__in=runs).delete()
 
 
 def retire_version_graph(version_id, actor):
@@ -17,7 +37,7 @@ def retire_version_graph(version_id, actor):
         raise ValueError('Source has not been withdrawn for deletion')
     library_id = version.document.knowledge_base_id
     KnowledgeBase.objects.select_for_update().get(pk=library_id)
-    GraphBatchReceipt.objects.filter(extraction__version_id=version_id).delete()
+    _stop_runs(GraphExtraction.objects.filter(version_id=version_id), 'source_deleted')
     candidates = list(GraphCandidate.objects.select_for_update().filter(chunk__version_id=version_id).order_by('pk'))
     aliases = list(Alias.objects.select_for_update().filter(source_version_id=version_id).order_by('pk'))
     relations = list(RelationEvidence.objects.select_for_update().filter(source_version_id=version_id).order_by('pk'))

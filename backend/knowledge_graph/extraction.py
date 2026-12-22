@@ -13,10 +13,12 @@ from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 
 from identity.services import ServiceAccountDenied, authorize_service_account
+from documents.models import DocumentVersion
+from knowledge_bases.models import KnowledgeBase
 from agent_runtime.diagnostics import Fault, report_failure
 
 from .candidates import current_sources
-from . import batch_receipts, priority
+from . import batch_receipts, priority, window
 from .admission import GraphAccess, Invalidated, SCOPE
 from .models import GraphExtraction
 from .publication import normalize as _norm, publish_facts as _write
@@ -199,6 +201,14 @@ def _source_chunks(version_id, artifact_id):
 
 def _claim(version_id, artifact_id, profile_id, model_name):
     with transaction.atomic():
+        # The source scan is only a hint. Serialize the claim with both deletion paths.
+        document_id = DocumentVersion.objects.filter(pk=version_id).values_list('document_id', flat=True).first()
+        if document_id is None or not batch_receipts.lock_document(document_id):
+            return None
+        if not DocumentVersion.objects.select_for_update(of=('self',)).filter(
+                pk=version_id, document_id=document_id, status='searchable', deletion_request__isnull=True
+                ).only('pk').first():
+            return None
         record, created = GraphExtraction.objects.select_for_update().get_or_create(
             version_id=version_id, parse_artifact_id=artifact_id, model_profile_id=profile_id,
             prompt_version=PROMPT_VERSION, defaults={'model_name': model_name[:255]})
@@ -206,15 +216,16 @@ def _claim(version_id, artifact_id, profile_id, model_name):
             now = timezone.now()
             stale = (record.status == GraphExtraction.Status.RUNNING
                      and record.started_at < _stale_before(now))
-            # Old enough for recovery does not imply the worker is gone.
-            if stale and connection.vendor == 'postgresql':
+            if not stale and (record.status != GraphExtraction.Status.FAILED
+                              or record.error == OPERATOR_CANCELLED or record.attempts >= MAX_ATTEMPTS):
+                return None
+            # A cancelled worker may still be draining HTTP after a block/unblock.
+            # Never replace the lease before verifying that it has released the lock.
+            if connection.vendor == 'postgresql':
                 with connection.cursor() as cursor:
                     cursor.execute('SELECT pg_try_advisory_xact_lock(%s)', [record.pk])
                     if not cursor.fetchone()[0]:
                         return None
-            if not stale and (record.status != GraphExtraction.Status.FAILED
-                              or record.error == OPERATOR_CANCELLED or record.attempts >= MAX_ATTEMPTS):
-                return None
             record.status, record.attempts, record.error = GraphExtraction.Status.RUNNING, record.attempts + 1, ''
             record.started_at, record.finished_at = now, None
             record.model_name = model_name[:255]
@@ -266,7 +277,7 @@ def extract_version(record, client, *, access=None):
                 return record
     try:
         return _extract_version(record, client, access=access)
-    except Invalidated as error:
+    except (Invalidated, priority.Deferred) as error:
         _finish(record, GraphExtraction.Status.FAILED, error=error.args[0], attempts=max(0, record.attempts - 1))
         return record
     except Exception as error:
@@ -286,9 +297,16 @@ def _call_with_upstream_retry(record, client, number, batch, *, gate=None):
         gate.wait()
         if gate.access is not None:
             gate.access.before_batch(record, batch)
+        window.require_open()
         try:
-            return _call_model(client, _prompt(batch))
+            with gate.stop.bind():
+                reply = _call_model(client, _prompt(batch))
+            window.require_open()
+            return reply
         except RuntimeError as error:
+            window.require_open()
+            if gate.stop.is_set():
+                raise priority.Deferred('graph_stopped') from None
             if error.args != ('model_upstream_unavailable',) or delay is None:
                 raise
             logger.warning('graph extraction %s: batch %s upstream unavailable, retrying in %ss',
@@ -384,6 +402,7 @@ def _collect_batches(record, client, batches, results, *, access=None):
     active = {}
     with BatchWorkers(workers, gate.stop) as pool:
         while True:
+            window.require_open()
             while remaining and len(active) < workers:
                 number = remaining.popleft()
                 batch, _ = batches[number]
@@ -393,6 +412,7 @@ def _collect_batches(record, client, batches, results, *, access=None):
             done, _ = wait(active, timeout=priority.POLL_SECONDS, return_when=FIRST_COMPLETED)
             if not _owned(record):
                 return False
+            window.require_open()
             failure = None
             for future in sorted(done, key=active.get):
                 number = active.pop(future)
@@ -435,6 +455,7 @@ def _collect_batches(record, client, batches, results, *, access=None):
 def _extract_version(record, client, *, access=None):
     if not _owned(record):
         return record
+    window.require_open()
     started = monotonic()
     version = record.version
     chunks = _source_chunks(version.pk, record.parse_artifact_id)
@@ -450,7 +471,7 @@ def _extract_version(record, client, *, access=None):
     batches = {number: (batch, stamp(number, batch))
                for number, batch in enumerate(_batches(chunks), 1)}
     results = batch_receipts.restore_batches(
-        record, batches, previous_stamp=lambda n, batch: stamp(n, batch, previous=True))
+        record, batches, previous_stamp=lambda n, batch: stamp(n, batch, previous=True), renew_access=access)
     reused = len(results)
     if not _collect_batches(record, client, batches, results, access=access):
         return record
@@ -479,6 +500,8 @@ def _extract_version(record, client, *, access=None):
     with transaction.atomic():
         if access is not None:
             access.check(lock=True)
+        # Workspace deletion locks library -> document -> versions -> runs.
+        KnowledgeBase.objects.select_for_update().only('pk').get(pk=version.document.knowledge_base_id)
         valid = batch_receipts.lock_source(record)
         if not _owned(record, lock=True):
             return record
@@ -494,7 +517,9 @@ def _extract_version(record, client, *, access=None):
             _finish(record, GraphExtraction.Status.FAILED, error='incomplete_replacement',
                     usage=usage, dropped_count=dropped)
             return record
+        window.require_open()
         counts = _write(record, version, current, entities, relations)
+        window.require_open()
         _finish(record, GraphExtraction.Status.SUCCEEDED, usage=usage, chunk_count=len(chunks),
                 entity_count=counts['entity'], alias_count=counts['alias'],
                 relation_count=counts['relation'], dropped_count=dropped)
@@ -532,11 +557,18 @@ def pending_sources(profile_id, version_ids=None):
     sources = current_sources().filter(~Exists(done))
     if version_ids is not None:
         sources = sources.filter(version_id__in=version_ids)
-    return sources.values_list('version_id', 'parse_artifact_id').distinct().order_by('version_id', 'parse_artifact_id')
+    paused = GraphExtraction.objects.filter(
+        version_id=OuterRef('version_id'), parse_artifact_id=OuterRef('parse_artifact_id'),
+        model_profile_id=profile_id, prompt_version=PROMPT_VERSION, status=GraphExtraction.Status.FAILED,
+        error__in=window.PAUSE_REASONS, batch_receipts__isnull=False)
+    return sources.values_list('version_id', 'parse_artifact_id').distinct().order_by(
+        Exists(paused).desc(), 'version_id', 'parse_artifact_id')
 
 
 def run_extraction(*, service_account_id, credential_revision, max_versions=40, budget_seconds=None,
                    purpose='graph', version_ids=None):
+    if not window.seconds_left():
+        return {'status': 'deferred', 'versions': 0}
     try:
         authorize_service_account(service_account_id, credential_revision=credential_revision, scope=SCOPE)
     except ServiceAccountDenied:
@@ -550,6 +582,9 @@ def run_extraction(*, service_account_id, credential_revision, max_versions=40, 
     started = monotonic()
     summary = {'status': 'completed', 'versions': 0, 'succeeded': 0, 'failed': 0}
     for version_id, artifact_id in list(pending_sources(profile_id, version_ids)[:max_versions]):
+        if not window.seconds_left():
+            summary['status'] = 'deferred'
+            break
         if budget_seconds is not None and monotonic() - started > budget_seconds:
             summary['status'] = 'budget_exhausted'
             break
@@ -560,7 +595,7 @@ def run_extraction(*, service_account_id, credential_revision, max_versions=40, 
         if record.error in ('model_changed', 'service_revoked'):
             summary['status'] = 'deferred'
             break
-        if record.error in ('foreground_busy', 'foreground_unknown', 'graph_stopped'):
+        if record.error in window.PAUSE_REASONS:
             summary['status'] = 'deferred'
             break
         summary['versions'] += 1
