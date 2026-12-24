@@ -36,7 +36,7 @@ python manage.py runserver 127.0.0.1:8000
 
 ## 自己接入模型和工具
 
-若只需要 Python 智能体运行时，可从仓库根目录运行 `python -m pip install ./backend`。导入名为 `agent_runtime`，使用 FastAPI 适配器时改用 `python -m pip install './backend[service]'`。该包只包含工作台使用的 28 个[运行时模块](agent-runtime.lock.json)，不打包网页、Django 业务应用或部署配置。完整工作台仍按上面的 Compose 方式部署。
+若只需要 Python 智能体运行时，可从仓库根目录运行 `python -m pip install ./backend`。导入名为 `agent_runtime`，使用 FastAPI 适配器时改用 `python -m pip install './backend[service]'`。该包只包含工作台使用的 32 个[运行时模块](agent-runtime.lock.json)，不打包网页、Django 业务应用或部署配置。完整工作台仍按上面的 Compose 方式部署。
 
 - 完整工作台通过管理员页面配置服务。公网模型只允许部署者在 `MCP_RAG_MODEL_ALLOWED_PUBLIC_ORIGINS` 中明确列出的 HTTPS 来源。Compose 将 `MRA_ALLOWED_HTTPS_ORIGINS` 映射到该设置。
 - 独立使用[智能体模型网关](agent_runtime/gateway.py)的环境加载器时，由宿主进程提供 `MCP_RAG_AI_BASE_URL`、`MCP_RAG_AI_MODEL` 和可选的 `MCP_RAG_AI_API_KEY`。这些变量仅用于该加载器。
@@ -45,6 +45,10 @@ python manage.py runserver 127.0.0.1:8000
 - 若将智能体嵌入独立 ASGI 服务，可按需安装 [requirements-service.txt](../requirements-service.txt)。对外提供服务前应由宿主处理认证、授权和凭据管理。
 
 ## 长回答与兼容性
+
+v0.5.1 沿用现有问答接口，无需增加必填参数或做数据库迁移。默认 Compose 已开启对话调度。新建的自动问答可在原有授权内补查明确指定的资料，选定项目组不会触发全组逐份扫描。恢复旧对话时仍按原任务的范围和权限核对来源。
+
+工作台将明确标记的草稿与可见正文分开，保留模型单独返回的推理事件。联网回答中的网址按已取得的搜索结果核对。四则运算可以校验数值来源和执行算式，公式是否适用仍需结合原文判断。
 
 - [模型网关](agent_runtime/gateway.py)默认省略 `max_tokens`，生成不设总时限。独立 Python 调用可显式传入 `max_tokens` 和 `timeout`。建连、检索和其他非生成操作各有自己的限制。
 - [配额结算](conversation/turn_tasks.py)读取 `model_budget.accounting_tokens` 作为本次请求的预估额度。旧事件的 `max_tokens` 仍可读取。实际用量以推理服务的计量为准。

@@ -4,10 +4,11 @@ import json
 import re
 import unicodedata
 from collections import Counter
-from decimal import Context, Decimal, DecimalException, Inexact, ROUND_HALF_EVEN, localcontext
+from decimal import Decimal
 
-
-_TRANSLATION = str.maketrans('×÷＋－−／（）', '*/+--/()')
+from agent_runtime.calculation import TRANSLATION as _TRANSLATION
+from agent_runtime.calculation import CalculationStream as CalculationStream
+from agent_runtime.calculation import calculate as _calculate
 
 
 def _unequal_weighted_average(tree, expression):
@@ -145,112 +146,3 @@ def render_calculation_answer(raw, chunks, *, question=''):
         return answer
     except (ValueError, TypeError, KeyError, SyntaxError, RecursionError, UnicodeError):
         raise RuntimeError('answer_calculation_invalid') from None
-
-
-def _calculate(expression):
-    expression = expression.translate(_TRANSLATION).strip()
-    try:
-        if not 0 < len(expression) <= 256 or not re.fullmatch(r'[0-9.+*/()\s-]+', expression):
-            raise ValueError
-        nesting = 0
-        for character in expression:
-            nesting += (character == '(') - (character == ')')
-            if nesting > 16:
-                raise ValueError
-        tree = ast.parse(expression, mode='eval')
-        if sum(1 for _ in ast.walk(tree)) > 64:
-            raise ValueError
-
-        def evaluate(node, depth=0):
-            if depth > 16:
-                raise ValueError
-            if isinstance(node, ast.Constant) and type(node.value) in (int, float):
-                token = ast.get_source_segment(expression, node)
-                if (token is None or not re.fullmatch(r'(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)', token)
-                        or sum(character.isdigit() for character in token) > 18):
-                    raise ValueError
-                value = Decimal(token)
-            elif isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
-                value = evaluate(node.operand, depth + 1)
-                if isinstance(node.op, ast.USub):
-                    value = -value
-            elif isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
-                left, right = evaluate(node.left, depth + 1), evaluate(node.right, depth + 1)
-                if isinstance(node.op, ast.Add):
-                    value = left + right
-                elif isinstance(node.op, ast.Sub):
-                    value = left - right
-                elif isinstance(node.op, ast.Mult):
-                    value = left * right
-                else:
-                    value = left / right
-            else:
-                raise ValueError
-            if not value.is_finite() or abs(value) > Decimal('1e18') or value and abs(value) < Decimal('1e-18'):
-                raise ValueError
-            return value
-
-        with localcontext(Context(prec=28, rounding=ROUND_HALF_EVEN, Emin=-100, Emax=100)) as context:
-            value = evaluate(tree.body)
-            approximate = context.flags[Inexact]
-        number = format(value if value else Decimal(0), 'f')
-        if '.' in number:
-            number = number.rstrip('0').rstrip('.')
-        display = ' '.join(expression.split())
-        return f'{display} {"≈" if approximate else "="} {number}'
-    except (SyntaxError, ValueError, TypeError, DecimalException, RecursionError):
-        raise RuntimeError('answer_calculation_invalid') from None
-
-
-class CalculationStream:
-    """Only <calc>...</calc> is a calculation; never expose an unfinished tag.
-
-    Inputs and formula selection remain the model's responsibility. This does not
-    validate ordinary prose arithmetic, source support, units or engineering meaning.
-    """
-
-    def __init__(self):
-        self.pending = ''
-
-    def feed(self, text, *, final=False):
-        self.pending += text
-        output = []
-        cursor = 0
-        while cursor < len(self.pending):
-            position = self.pending.find('<', cursor)
-            if position < 0:
-                output.append(self.pending[cursor:])
-                cursor = len(self.pending)
-                break
-            output.append(self.pending[cursor:position])
-            cursor = position
-            # Only a possible tag needs case normalization, even in a long batch.
-            lower = self.pending[position:position + 7].lower()
-            if lower.startswith('<calc>'):
-                if not self.pending.startswith('<calc>', position):
-                    raise RuntimeError('answer_calculation_invalid')
-                end = self.pending.find('</calc>', position + 6, position + 6 + 256 + 7)
-                if end < 0:
-                    if final or len(self.pending) - position > 6 + 256 + 7:
-                        raise RuntimeError('answer_calculation_invalid')
-                    interior = self.pending[position + 6:]
-                    if '<' in interior and not '</calc>'.startswith(interior[interior.index('<'):]):
-                        raise RuntimeError('answer_calculation_invalid')
-                    break
-                output.append(_calculate(self.pending[position + 6:end]))
-                cursor = end + 7
-            elif any(len(lower) < len(tag) and tag.startswith(lower) for tag in ('<calc>', '</calc>')):
-                if final:
-                    if len(lower) > 1:
-                        raise RuntimeError('answer_calculation_invalid')
-                    output.append('<')
-                    cursor += 1
-                break
-            elif lower.startswith(('<calc', '</calc')):
-                raise RuntimeError('answer_calculation_invalid')
-            else:
-                # Keep unrelated comparison signs and legacy non-calculation text.
-                output.append('<')
-                cursor += 1
-        self.pending = self.pending[cursor:]
-        return ''.join(output)

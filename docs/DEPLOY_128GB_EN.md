@@ -265,6 +265,8 @@ The [MinerU Tasks client](../backend/ingestion/mineru_local_client.py) expects a
 2. Set `MCP_RAG_WEB_SEARCH_URL` on `web` and `worker` in an override outside Git. Set `MCP_RAG_WEB_SEARCH_ENGINES` only to restrict engines. Load the override as described above and run the status command from step 3. Expect `Web search disabled`. If it reports `not configured`, check the URL and the container environment.
 3. Open **Administration → Models → Web search**, enter a reason and enable it. Search terms go to your SearXNG instance and may reach the engines it uses. Leave this off for sensitive queries. To disable, turn off the administrator switch before removing the settings and reloading the services.
 
+A search task can trigger one additional public query. If the first pass leaves another public topic uncovered, the workspace can select a phrase from the user's exact words. Your configured model receives the full current question, the first search terms and the candidate phrase for review. Only explicit approval while search remains enabled allows the follow-up phrase to reach SearXNG. The workspace uses returned titles, snippets and URLs without opening the result pages. Check the original page to verify its publisher or current status.
+
 Plain text Q&A needs neither integration. The repository does not grant access to a parser or search service.
 
 ## 9. Troubleshooting and upgrades

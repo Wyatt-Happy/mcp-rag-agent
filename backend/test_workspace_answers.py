@@ -10,11 +10,17 @@ from django.core import signing
 from django.test import SimpleTestCase
 
 from agent_runtime import workspace_plan
+from agent_runtime.answer_review import WebLinkStream, verified_claim
+from agent_runtime.answer_visibility import AnswerVisibility, strip_private_blocks
 from agent_runtime.execution import ExecutionSettings
 from agent_runtime.gateway import ModelGateway
+from agent_runtime.web_sources import public_alternative, rank_web_results
+from agent_runtime.workspace_graph import missing_versions
+from agents import web_search_agent
 from conversation import file_inventory, turn_tasks
 from conversation.history import _memory_turn
 from model_gateway.gateway import HTTPModelClient
+from workspace_sdk.knowledge import merge_document_sources
 
 
 def _notes(count):
@@ -123,3 +129,76 @@ class WorkspaceAnswerTests(SimpleTestCase):
             restored = batch_receipts.restore_batches(
                 object(), pending, previous_stamp=lambda n, batch: 'previous' if n < 3 else 'changed')
             self.assertEqual(set(restored), {1})
+
+
+class WorkspaceSourceTests(SimpleTestCase):
+    def test_explicit_files_share_a_budget_without_expanding_the_allowed_scope(self):
+        def row(pk, version, text):
+            return SimpleNamespace(pk=pk, version_id=version, text=text)
+
+        first = [row(1, 7, 'Basil'), row(2, 7, 'Mint')]
+        extra = [row(3, 9, 'Sage')]
+        self.assertEqual(missing_versions([], [7]), [])
+        self.assertEqual(missing_versions([7, 9, 9], [7]), [9])
+        result = merge_document_sources(first, extra, required_versions=[7, 9], limit=2)
+        self.assertEqual(result, [first[0], extra[0]])
+        for bad in (row(4, 11, 'Thyme'), row(1, 7, 'Changed text')):
+            with self.assertRaises(PermissionError):
+                merge_document_sources(first, [bad], required_versions=[7, 9], limit=2)
+
+    def test_followup_requires_current_words_and_separate_approval(self):
+        question = 'Compare basil and sage.'
+        first = {'status': 'not_found'}
+        self.assertEqual(public_alternative('sage', question), 'sage')
+        self.assertEqual(public_alternative('sage', 'message'), '')
+        self.assertEqual(public_alternative('thyme', question), '')
+        with (patch.object(web_search_agent, 'web_search_enabled', return_value=True) as enabled,
+              patch.object(web_search_agent, 'run_web_search') as search):
+            def follow(candidate, decision):
+                return web_search_agent.complete_public_followup(
+                    question, 'basil', candidate, first, decision, running=lambda: True)
+
+            self.assertEqual(follow('thyme', '{"approved":true}'), first)
+            self.assertEqual(follow('sage', '{"approved":false}'), first)
+            self.assertEqual(follow('sage', '{"approved":true,"query":"thyme"}'), first)
+            enabled.return_value = False
+            self.assertEqual(follow('sage', '{"approved":true}'), {'status': 'unavailable'})
+            search.assert_not_called()
+            enabled.return_value = True
+            search.return_value = {'status': 'ok', 'data': [
+                {'title': 'Sage', 'snippet': 'Growing sage in a container', 'url': 'https://example.org/sage'}]}
+            self.assertEqual(follow('sage', '{"approved":true}')['status'], 'ok')
+            search.assert_called_once()
+            self.assertEqual(search.call_args.args, ('sage',))
+
+    def test_duplicates_cannot_crowd_out_another_topic(self):
+        rows = [
+            {'title': 'Basil', 'snippet': 'Short', 'url': 'https://example.org/herbs#intro'},
+            {'title': 'Basil', 'snippet': 'Growing basil from seed in spring',
+             'url': 'https://example.org/herbs#spring'},
+            {'title': 'Sage', 'snippet': 'Caring for sage all year', 'url': 'https://example.org/sage'},
+        ]
+        hits = rank_web_results(rows, query='basil', alternative='sage', max_results=2)
+        self.assertCountEqual(hits, rows[1:])
+
+    def test_only_actual_results_survive_split_link_frames(self):
+        valid = 'https://example.org/sage'
+        stream = WebLinkStream([valid])
+        emitted = stream.feed(valid + ' ' + valid)
+        self.assertEqual(emitted, valid + ' ')
+        self.assertEqual(stream.feed('/other', final=True), '（网址未核实）')
+
+    def test_only_visible_prose_survives_chunk_boundaries(self):
+        parts = ['[[草', '稿]]draft[[答', '复]]Water ', '<thi', 'nk>notes</think>', 'daily.']
+        stream = AnswerVisibility()
+        visible = ''.join(stream.feed(part) for part in parts) + stream.finish()
+        self.assertEqual(visible, 'Water daily.')
+        self.assertEqual(visible, strip_private_blocks(''.join(parts)))
+        self.assertEqual(strip_private_blocks('Done.<analysis>unfinished'), 'Done.')
+
+    def test_arithmetic_uses_attached_values_and_consistent_units(self):
+        excerpts = ['Tray A holds 8 kg.', 'Tray B holds 5 kg.']
+        self.assertEqual(verified_claim('<calc>8+5</calc> kg', excerpts), '8+5 = 13 kg')
+        self.assertIsNone(verified_claim('<calc>8+6</calc> kg', excerpts))
+        self.assertIsNone(verified_claim('<calc>8+5</calc> g', excerpts))
+        self.assertIsNone(verified_claim('13 kg', excerpts))

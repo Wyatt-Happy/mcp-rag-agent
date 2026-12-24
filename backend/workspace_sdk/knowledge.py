@@ -89,6 +89,28 @@ def current_sources(actor, chunks, libraries, *, version_ids):
     return rows
 
 
+def merge_document_sources(first, extra, *, required_versions, limit):
+    """Retain the best hit per selected version, then fill remaining slots in rank order."""
+    wanted = set(required_versions)
+    if not wanted or type(limit) is not int or limit < len(wanted):
+        raise ValueError('Invalid document coverage budget')
+    seen, best = {}, {}
+    for chunk in [*first, *extra]:
+        if chunk.version_id not in wanted:
+            raise PermissionError('Evidence outside selected versions')
+        previous = seen.setdefault(chunk.pk, chunk)
+        if (previous.version_id != chunk.version_id or previous.text != chunk.text
+                or getattr(previous, 'replay_index', None) != getattr(chunk, 'replay_index', None)):
+            raise PermissionError('Conflicting evidence')
+        best.setdefault(chunk.version_id, chunk.pk)
+    keep = set(best.values())
+    for pk in seen:
+        if len(keep) == limit:
+            break
+        keep.add(pk)
+    return [chunk for pk, chunk in seen.items() if pk in keep]
+
+
 def _bind_context(actor, run_id: int, execution_generation: int, *, observe=None):
     """Let the trusted workspace retain a delivery check, never an agent-supplied proof."""
     from conversation import services

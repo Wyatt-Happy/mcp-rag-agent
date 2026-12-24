@@ -16,6 +16,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from . import execution
+from .answer_visibility import AnswerVisibility
 from .catalog import BusinessResult
 from .runtime import Generation, _ModelCall
 
@@ -153,41 +154,35 @@ def _frames(response: HTTPResponse, stream: bool) -> Iterator[dict[str, Any]]:
 
 
 def _visible(parts: Iterator[str]) -> Iterator[str]:
-    """Ignore explicit reasoning spans even when the tags straddle frames."""
-    tags = ("<think>", "<analysis>", "<reasoning>")
-    candidates = (*tags, *("</" + tag[1:] for tag in tags))
-    longest = max(map(len, candidates))
-    stack: list[str] = []
-    pending = ""
+    """Use the same draft boundaries as the host, rejecting malformed provider frames."""
+    visibility = AnswerVisibility()
     for part in parts:
-        pending += part
-        while pending:
-            i = pending.find("<")
-            if i != 0:
-                end = i if i > 0 else len(pending)
-                if not stack:
-                    yield pending[:end]
-                pending = pending[end:]
-                continue
-            head = pending[:longest].lower()
-            if any(tag.startswith(head) and tag != head for tag in candidates):
-                break
-            marker = next((tag for tag in candidates if head.startswith(tag)), None)
-            if marker is None:
-                if not stack:
-                    yield "<"
-                pending = pending[1:]
-                continue
-            if marker.startswith("</"):
-                if not stack or stack.pop()[1:] != marker[2:]:
-                    raise GatewayError("invalid_response")
-            else:
-                stack.append(marker)
-            pending = pending[len(marker):]
-    if stack:
+        value = visibility.feed(part)
+        if visibility.unmatched:
+            raise GatewayError("invalid_response")
+        if value:
+            yield value
+    if visibility.incomplete:
         raise GatewayError("incomplete")
-    if pending:
-        yield pending
+    if tail := visibility.finish():
+        yield tail
+
+
+def _json_reply(text: str) -> str:
+    """Skip an explicit private preamble, then validate the untouched JSON."""
+    if text.lstrip().startswith(("<", "[[草稿]]", "[[答复]]")):
+        visibility = AnswerVisibility()
+        for index, char in enumerate(text):
+            visible = visibility.feed(char)
+            if visibility.unmatched:
+                raise GatewayError("invalid_response")
+            if visible.strip():
+                text = visible + text[index + 1:]
+                break
+        else:
+            raise GatewayError("invalid_response")
+    _json_object(text)
+    return text
 
 
 def _prompt(request: Generation | str) -> str:
@@ -337,13 +332,16 @@ class ModelGateway(_ModelEndpoint):
     def __init__(self, base_url: str, model: str, *, api_key: str | None = None,
                  timeout: float | None = None, max_concurrency: int = 2,
                  max_tokens: int | None = None, enable_thinking: bool = False,
+                 temperature: float = 0.0,
                  metrics: Callable[[GatewayMetric], None] | None = None):
         super().__init__(base_url, model, api_key=api_key, timeout=timeout,
                          max_concurrency=max_concurrency, metrics=metrics)
         if (max_tokens is not None and (type(max_tokens) is not int or max_tokens < 1)
-                or type(enable_thinking) is not bool):
+                or type(enable_thinking) is not bool
+                or type(temperature) not in (int, float) or not 0 <= temperature <= 1):
             raise ValueError("Invalid gateway configuration")
         self._limit, self._think = max_tokens, enable_thinking
+        self._temperature = float(temperature)
 
     @classmethod
     def from_env(cls, **options: Any) -> ModelGateway:
@@ -386,7 +384,7 @@ class ModelGateway(_ModelEndpoint):
             response_format = {"type": "json_schema",
                                "json_schema": {"name": "mra_result", "schema": output_schema, "strict": True}}
         body = json.dumps({
-            "model": self.model, "stream": stream, "temperature": 0,
+            "model": self.model, "stream": stream, "temperature": 0 if json_mode else self._temperature,
             **({"max_tokens": tokens} if tokens is not None else {}),
             "messages": [{"role": "user", "content": _prompt(prompt)}],
             "chat_template_kwargs": {"enable_thinking": self._think and not json_mode},
@@ -422,12 +420,12 @@ class ModelGateway(_ModelEndpoint):
                 raise GatewayError("incomplete")
 
         with self._post(body, cancelled, stream) as reply:
-            parts = _visible(chunks(reply))
+            parts = chunks(reply)
             emitted = False
             if json_mode:
-                text = "".join(parts)
-                _json_object(text)
-                parts = iter([text])
+                parts = iter([_json_reply("".join(parts))])
+            else:
+                parts = _visible(parts)
             for part in parts:
                 reply.check()
                 emitted |= bool(part.strip())

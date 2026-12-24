@@ -1448,7 +1448,7 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                 reply = {'status': 'not_found' if result.status == 'no_record' else result.status,
                          'data': result.data}
             elif request['kind'] == 'web':
-                from agents.web_search_agent import run_web_search
+                from agents.web_search_agent import complete_public_followup, review_public_followup, run_web_search
 
                 yield emit('step', step_payload('web_search'))
                 started = monotonic()
@@ -1458,6 +1458,12 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
 
                 reply = run_web_search(web_query, running=web_running, **(
                     {} if dialogue else {'search': search_web, 'enabled': web_search_enabled}))
+                if (public_alternative and web_allowed and web_search_enabled()
+                        and (prompt := review_public_followup(run.question, web_query, public_alternative, reply))):
+                    decision, failed = yield from control_reply(
+                        prompt, turn_tasks.PUBLIC_SPAN_TOKENS, 'public_query', library_ids, sources)
+                    reply = complete_public_followup(run.question, web_query, public_alternative, reply,
+                                                     decision if not failed else None, running=web_running)
                 if reply['status'] == 'cancelled':
                     reason = ('client_disconnected' if disconnected is not None and disconnected.is_set()
                               else 'cancelled_or_access_revoked')
@@ -1490,6 +1496,7 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
             restore_progress()
         if structured:
             from agents.dialogue_graph import run_task_graph, run_understanding_graph
+            from agent_runtime.workspace_graph import missing_versions
         business_tools = []
         if dialogue:
             business_catalog = business_tools_for_run(user, run, running=lambda: running(
@@ -1943,6 +1950,8 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                 task = {**task, 'intent': intent}
             web_results = []
             web_requested = intent == INTENT_WEB or bool(use_task_graph and task.get('web'))
+            public_alternative = (task.get('public_alternative')
+                                  if dialogue and web_requested and task_id != task_resume_id else None)
             public_span_tokens = 0
             if web_requested and not synthesis:
                 if dialogue:
@@ -1992,6 +2001,8 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
             else:
                 resumed_document_chunks = None
             graph, document_request, task_decision = None, None, None
+            required_versions = []
+            supplement_unavailable = False
             if use_task_graph:
                 task_reads = (business_catalog.task_reads(
                     run.question, effective_question, *(item['question'] for item in memory if not replaced))
@@ -2001,13 +2012,23 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                          if library_ids and task_version_ids != [] and focus['mode'] != 'outside' else [])
                 # Keep validated UI choices out of the graph's two-field schema.
                 candidate = ({key: needed[key] for key in ('question', 'partial')} if choices else needed)
-                review_empty = bool(step.review_empty and not record and not needed
-                                    and not comparison_resume and resumed_document_chunks is None)
+                review_scope = bool(step.review_empty and not record and not needed
+                                    and not comparison_resume and not inventory)
+                review_empty = review_scope and resumed_document_chunks is None
+                # A group grant is not a request to search every file in that group.
+                # Supplement only an explicitly selected, bounded set of versions.
+                if (review_scope and scope and run.scope_mode == 'auto' and focus['version_ids'] is not None
+                        and task_version_ids and 1 < len(task_version_ids)
+                        <= min(16, run.scope_snapshot['bounds']['retrieval_limit'])):
+                    required_versions = task_version_ids
+                # Reserve the independent review inside the same control budget.
+                if public_alternative:
+                    public_span_tokens += turn_tasks.PUBLIC_SPAN_TOKENS
                 graph = run_task_graph(question=task_question, intent=intent, clarification=candidate,
                     prior_context=[] if replaced else memory, tools=business_tools, document_scope=scope,
                     business_requested=task.get('business', False), web_requested=web_requested,
                     public_query_ready=bool(web_query), public_span_tokens=public_span_tokens,
-                    review_missing=step.review_missing, review_empty=review_empty)
+                    review_missing=step.review_missing, review_empty=review_empty, required_versions=required_versions)
                 try:
                     request = next(graph)
                 except StopIteration as done:
@@ -2110,7 +2131,7 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                     standard_options = ({'applicable_project_ids': [query_context['applicable_project_id']],
                         'region_code': query_context['region_code'], 'purpose_code': query_context['purpose_code']}
                         if query_context else {})
-                    def lookup_document(query):
+                    def lookup_document(query, *, selected=None):
                         nonlocal document_unavailable, inventory_gaps
                         try:
                             if inventory:
@@ -2122,7 +2143,8 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                             if run.scope_mode == 'auto':
                                 return knowledge._search_turn(user, run, query,
                                     cancelled=cancellation, fanout=search_fanout, search_record=search_record,
-                                    record=record, registry=source_registry, focus_ids=focus['version_ids'])
+                                    record=record, registry=source_registry,
+                                    focus_ids=focus['version_ids'] if selected is None else selected)
                             return list(search_fn(user, query, limit=5, knowledge_base_ids=library_ids,
                                 as_of=run.query_as_of, **standard_options,
                                 **({'cancelled': cancellation} if search_fn is search else {})))
@@ -2178,17 +2200,19 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                     step_started_at = monotonic()
                     chunks, citations = checked_document(chunks)
             refined = False
+            selected_versions = []
             lookup_performed = True
             while document_request is not None:
                 if not refined:
                     yield emit('step', step_payload('evidence_validation', step_started_at))
-                if show_progress and lookup_performed:
-                    yield from report('evidence' if chunks else 'unavailable' if document_unavailable else 'empty',
-                                      len(chunks), task_id, repeatable=True)
                 checked = [{'number': index, 'text': chunk.text[:240], 'version_id': chunk.version_id}
-                           for index, chunk in enumerate(chunks, 1)]
+                           for index, chunk in enumerate(chunks, 1)
+                           if not refined or not selected_versions or chunk.version_id in selected_versions]
+                if show_progress and lookup_performed:
+                    status = 'unavailable' if document_unavailable or supplement_unavailable else 'empty'
+                    yield from report('evidence' if checked else status, len(checked), task_id, repeatable=True)
                 try:
-                    request = graph.send({'status': ('unavailable' if document_unavailable
+                    request = graph.send({'status': ('unavailable' if document_unavailable or supplement_unavailable
                                                      else 'ok' if checked else 'not_found'), 'evidence': checked})
                 except StopIteration as done:
                     task_decision = done.value
@@ -2197,25 +2221,40 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                     graph, request, [*chunks, *history_sources], has_receipts=True)
                 if additional is None:
                     break
-                if (additional['kind'] != 'refine_document' or refined or chunks or document_unavailable
+                if (additional['kind'] != 'refine_document' or refined or document_unavailable
                         or intent != INTENT_RETRIEVE or not review_empty or record or not library_ids):
                     raise RuntimeError('dialogue_document_request_repeated')
                 refined = True
                 # Preserve the exact source selection, section hints, cancellation and ACL gates.
-                hint = additional['query']
-                narrowed = turn_tasks.query_with_hint(search_question, hint, focus, source_registry)
-                if narrowed == search_question:
-                    lookup_performed = False
-                    continue
+                selected_versions = missing_versions(required_versions, (c.version_id for c in chunks)) if chunks else []
+                if chunks:
+                    if not selected_versions or additional.get('version_ids') != selected_versions:
+                        raise RunConflict('access_revoked')
+                    narrowed = search_question
+                else:
+                    narrowed = turn_tasks.query_with_hint(search_question, additional['query'], focus, source_registry)
+                    if narrowed == search_question:
+                        lookup_performed = False
+                        continue
                 if show_progress:
                     yield from report('review', 1, task_id)
                 check_business()
-                if not running(user, run_id, library_ids, disconnected=disconnected, chunks=history_sources):
+                if not running(user, run_id, library_ids, disconnected=disconnected, chunks=[*chunks, *history_sources]):
                     raise RunConflict('cancelled_or_access_revoked')
-                chunks = lookup_document(narrowed)
+                extra = lookup_document(narrowed, selected=selected_versions or None)
                 if cancellation.is_set():
                     raise RunConflict(cancellation.reason)
-                chunks, citations = checked_document(chunks)
+                if selected_versions:
+                    supplement_unavailable, document_unavailable = document_unavailable, False
+                    if any(chunk.version_id not in selected_versions for chunk in extra):
+                        raise RunConflict('access_revoked')
+                    try:
+                        extra = knowledge.merge_document_sources(
+                            chunks, extra, required_versions=required_versions,
+                            limit=run.scope_snapshot['bounds']['retrieval_limit'])
+                    except PermissionError:
+                        raise RunConflict('access_revoked') from None
+                chunks, citations = checked_document(extra)
             if task_decision is not None:
                 if task_id != task_resume_id:
                     needed = task_decision['clarification']
@@ -2281,12 +2320,18 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                 include_conflict = bool(dialogue and conflict and (web_results or business_facts))
                 rendered_prompt = enrich_prompt(rendered_prompt, synthesis=synthesis, report_groups=report_groups,
                     general_notes=general_notes if synthesis else {}, missing_question=needed['question'] if partial_answer else None,
-                    web_date=run.query_as_of.isoformat() if structured and web_requested else None, has_web=bool(web_results),
+                    web_date=run.query_as_of.isoformat() if structured and (web_requested or web_results) else None,
+                    has_web=bool(web_results),
                     include_conflict=include_conflict, conflict=conflict, business_observations=business_observations,
                     document_unavailable=document_unavailable, delivery=task['question'] if dialogue and len(tasks) > 1 else None)
                 if include_conflict:
                     conflict = ''
                     defer_answer = calculation_mode or mixed_mode
+                if required_versions and not calculation_mode:
+                    absent = missing_versions(required_versions, (chunk.version_id for chunk in chunks))
+                    if absent:
+                        rendered_prompt += ('\n部分指定材料未取得可核对原文。先交付有依据的部分，'
+                                            '说明未覆盖的材料，不能用其他文件代替或推断其内容。')
             else:
                 rendered_prompt = comparison_prompt(prepared,
                     allow_question=use_comparison_engine and not comparison_resume,
@@ -2318,7 +2363,7 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                                           recovery=recovery is not None, execution_generation=execution_generation)
                     recall = ({'task_id': task_id, 'chunk_ids': [chunk.pk for chunk in chunks]}
                               if reusable_recall and intent == INTENT_RETRIEVE and chunks
-                              and not document_unavailable else None)
+                              and not document_unavailable and not supplement_unavailable else None)
                     if inventory and recall:
                         recall['inventory_gaps'] = inventory_gaps
                     remember({'capture': capture, 'document_recall': recall})
@@ -2475,16 +2520,25 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                 opening = emit('step', step_payload('answer_generation'))
                 yield opening
                 step_started_at = monotonic()
-                known_measurements = (set().union(*(_measures(chunk.text) for chunk in chunks))
-                                      if not (calculation_mode or mixed_mode) and MEASURE_REQUEST_RE.search(task['question']) else set())
+                # A workbook chunk can hold other rows that are not evidence for this answer.
+                measurement_sources = ()
+                if not (calculation_mode or mixed_mode) and MEASURE_REQUEST_RE.search(task['question']):
+                    measurement_sources = tuple(_measures(item.text) for item in calculation_sources(chunks, record))
+                    measurement_sources += tuple(_measures(item.get('snippet')) for item in web_results)
+                known_measurements = set().union(*measurement_sources)
                 if not running(user, run_id, library_ids,
                                        disconnected=disconnected, chunks=guarded_sources):
                     raise RunConflict('access_revoked')
                 check_business()
-                markers = CitedStream(len(chunks) + len(web_results), allow_uncited=not calculation_mode)
+                # A mixed answer already checks generated fields separately from
+                # verbatim quotations. Do not rewrite the original quotations.
+                web_urls = (tuple(item['url'] for item in web_results if item.get('url'))
+                            if (web_requested or web_results) and not mixed_mode and not calculation_mode else None)
+                markers = CitedStream(len(chunks) + len(web_results), allow_uncited=not calculation_mode,
+                                      web_urls=web_urls)
                 answer_parts = []
-                defer_answer = defer_answer or bool(known_measurements)
-                durable_prose = not (calculation_mode or mixed_mode or known_measurements
+                defer_answer = defer_answer or bool(measurement_sources)
+                durable_prose = not (calculation_mode or mixed_mode or measurement_sources
                                      or state['stage'] == 'business')
                 prompt_sha = _digest(rendered_prompt)
                 draft = {'task_id': task_id, 'after': opening.sequence, 'prompt_sha': prompt_sha,
@@ -2512,7 +2566,8 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                 def reset_markers():
                     nonlocal markers
                     previous = markers
-                    markers = CitedStream(len(chunks) + len(web_results), allow_uncited=not calculation_mode)
+                    markers = CitedStream(len(chunks) + len(web_results), allow_uncited=not calculation_mode,
+                                          web_urls=web_urls)
                     if answer_parts:
                         markers.restore_prefix(previous.cited, previous.math_end)
 
@@ -2565,7 +2620,7 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                     delivered=answer_parts, feed=lambda text: markers.feed(text), reset=reset_markers,
                     publish=publish_delta, reasoning=reasoning, emit_reasoning=lambda payload: emit('reasoning', payload),
                     event_type=ModelStreamChunk, response_limit=None,
-                    private=bool(calculation_mode or mixed_mode or known_measurements), calculation=calculation_mode,
+                    private=bool(calculation_mode or mixed_mode or measurement_sources), calculation=calculation_mode,
                     suppress_reasoning=bool(business_observations), eof=bool(draft.get('eof')),
                     batch_seconds=ANSWER_BATCH_SECONDS, batch_parts=ANSWER_BATCH_PARTS, batch_chars=ANSWER_BATCH_CHARS)
                 if calculation_mode:
@@ -2580,9 +2635,10 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                         rendered += '\n\n' + live_notice
                     require_current_answer()
                     tail = markers.feed(rendered) + markers.finish()
-                elif known_measurements:
+                elif measurement_sources:
                     retained, removed_measurements = retain_verified_measurements(
-                        buffered, known_measurements | _measures(task['question']), _measures)
+                        buffered, known_measurements | _measures(task['question']), _measures,
+                        by_source=measurement_sources)
                     tail = markers.feed(retained) + markers.finish()
                 else:
                     tail = buffered + markers.finish()

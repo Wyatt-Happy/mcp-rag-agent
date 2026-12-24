@@ -35,8 +35,9 @@ _ASSISTANT = '你是 MCP RAG Agent，帮助用户理解和整理知识。'
 
 
 class CitedStream(answers.CitedStream):
-    def __init__(self, evidence_count, *, allow_uncited=False):
-        super().__init__(evidence_count, allow_uncited=allow_uncited, calculations=CalculationStream())
+    def __init__(self, evidence_count, *, allow_uncited=False, web_urls=None):
+        super().__init__(evidence_count, allow_uncited=allow_uncited, calculations=CalculationStream(),
+                         web_urls=web_urls)
 
 
 def _source_identity(chunk):
@@ -178,7 +179,8 @@ def direct_prompt(question, memory=(), *, allow_general=False):
 def render_mixed_answer(raw, chunks, web=(), *, record=None, business=True, excerpts_only=False):
     """Attach citation markers only to verified verbatim excerpts, then number as usual."""
     sources = [_citable_text(chunk, record) for chunk in chunks] + [item['snippet'] for item in web]
-    return answers.render_mixed_answer(raw, sources, business=business, excerpts_only=excerpts_only)
+    return answers.render_mixed_answer(raw, sources, business=business, excerpts_only=excerpts_only,
+                                       web_urls=(item['url'] for item in web if item.get('url')) if web else None)
 
 
 def calculation_requested(question):

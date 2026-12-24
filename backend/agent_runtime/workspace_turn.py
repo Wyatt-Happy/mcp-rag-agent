@@ -10,6 +10,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
+from .answer_review import PUBLIC_REVIEW
 from .workspace_plan import INTENT_DIRECT, INTENT_RETRIEVE, INTENT_REUSE, Task
 
 
@@ -111,6 +112,7 @@ def enrich_prompt(rendered_prompt: str, *, synthesis: bool, report_groups: list[
                   document_unavailable: bool, delivery: str | None) -> str:
     if synthesis:
         rendered_prompt += ('\n按以下各项组织汇总报告。各项资料只支撑其原文所述内容；'
+            '先核对每项的对象、版本和实际资料编号。跨项推断需有连接两项的明确依据，不能用相近名称代替。'
             '缺少原文时可以整理前序无引用的通用说明，明确其性质，勿写成摘自文件的事实。\n'
             + json.dumps(report_groups, ensure_ascii=False))
         if general_notes:
@@ -124,7 +126,7 @@ def enrich_prompt(rendered_prompt: str, *, synthesis: bool, report_groups: list[
         rendered_prompt += ('\n这是使用公开来源的任务。涉及今天、当前或最新的数据时，请核对来源日期和'
             '用户所问地点；当前日期为 ' + web_date
             + '。网页没有可核对的实时结果时，可以解释通用信息或说明缺口，勿凭印象提供实时数字。'
-            '需要官网或一手出处时，区分主体发布的来源与转载、导航站及相似域名。缺少可靠一手证据就明确说明。')
+            + PUBLIC_REVIEW)
         if not has_web:
             rendered_prompt += '\n本次未取得可用的公开结果。说明这部分缺口，继续完成其他有依据的部分。'
     if include_conflict:

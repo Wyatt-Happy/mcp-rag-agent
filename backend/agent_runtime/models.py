@@ -155,7 +155,7 @@ def _validate_profile(value: object, *, rerank: bool, embedding: bool) -> None:
     if embedding:
         allowed.update({"dimensions", "protocol"})
     elif not rerank:
-        allowed.update({"max_tokens", "enable_thinking"})
+        allowed.update({"max_tokens", "enable_thinking", "temperature"})
     if type(value) is not dict or not required <= value.keys() <= allowed or not _name(value["model"]):
         raise ValueError("Invalid model profile fields")
     if "protocol" in value and value["protocol"] not in ("openai", "embedding_gemma"):
@@ -169,10 +169,12 @@ def _validate_profile(value: object, *, rerank: bool, embedding: bool) -> None:
     timeout = value.get("timeout_seconds")
     tokens = value.get("max_tokens")
     concurrency = value.get("max_concurrency", 2)
+    temperature = value.get("temperature", 0)
     if ("timeout_seconds" in value and (type(timeout) is not int and type(timeout) is not float
                                         or not 0 < timeout <= TIMEOUT_MAX)
             or type(concurrency) is not int or concurrency < 1
             or "max_tokens" in value and (type(tokens) is not int or tokens < 1)
+            or type(temperature) not in (int, float) or not 0 <= temperature <= 1
             or type(value.get("enable_thinking", False)) is not bool):
         raise ValueError("Invalid model budget or thinking setting")
 
@@ -250,7 +252,9 @@ class ModelSet:
                 "timeout": profile.get("timeout_seconds", timeout),
                 "max_concurrency": profile.get("max_concurrency", execution.max_concurrency if execution else 2),
                 "metrics": partial(metrics, alias) if metrics is not None else None,
-                **{k: profile[k] for k in ("enable_thinking", "max_tokens", "dimensions", "protocol") if k in profile},
+                **{k: profile[k] for k in (
+                    "enable_thinking", "max_tokens", "temperature", "dimensions", "protocol",
+                ) if k in profile},
             }
 
         planner = ModelGateway(**options(roles["planner"]))

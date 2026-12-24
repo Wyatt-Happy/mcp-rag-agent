@@ -13,7 +13,7 @@ from .gateway import _address
 _BUILTINS = frozenset({"rag", "knowledge_graph", "web_search", "business"})
 OPTIONAL_MODULES = {
     "knowledge_graph": ("relations", "graph_extract"),
-    "web_search": ("web", "public_search"),
+    "web_search": ("web", "public_search", "web_sources"),
     "milvus": ("milvus",),
     "mcp": ("mcp", "stdio"),
     "rag_files": ("rag",),
@@ -99,7 +99,8 @@ def web_settings(document: dict[str, Any], enabled: bool,
         return None
     variable = config.get("endpoint_env")
     limit = config.get("max_results", 5)
-    if (not config.keys() <= {"enabled", "provider", "endpoint_env", "max_results", "allow_internal_data"}
+    if (not config.keys() <= {"enabled", "provider", "endpoint_env", "max_results", "allow_internal_data",
+                              "preferred_sites"}
             or config.get("provider") != "searxng" or config.get("allow_internal_data", False) is not False
             or type(variable) is not str or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", variable)
             or type(limit) is not int or not 1 <= limit <= 20):
@@ -108,7 +109,11 @@ def web_settings(document: dict[str, Any], enabled: bool,
     if not endpoint:
         raise ValueError("Missing SearXNG endpoint")
     validate_web_endpoint(endpoint)
-    return {"endpoint": endpoint, "max_results": limit}
+    settings: dict[str, Any] = {"endpoint": endpoint, "max_results": limit}
+    if "preferred_sites" in config:
+        from .web_sources import preferred_domains
+        settings["preferred_sites"] = preferred_domains(config["preferred_sites"])
+    return settings
 
 
 def validate_web_endpoint(endpoint: str) -> None:

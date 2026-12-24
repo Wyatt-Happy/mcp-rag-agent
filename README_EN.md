@@ -31,7 +31,7 @@
 
 **MCP RAG Agent** brings document search, streamed answers and an interactive knowledge graph into one workspace. Start with a browser demo or run the full stack on one machine. You create the administrator, choose the models and control which files each user can search.
 
-**[v0.5 · First full performance tuning release](https://github.com/Wyatt-Happy/mcp-rag-agent/releases/tag/v0.5)** · [Measurements and limits](#benchmarks) · [128 GB deployment](docs/DEPLOY_128GB_EN.md)
+**[v0.5.1 · More natural replies and improved workspace search](https://github.com/Wyatt-Happy/mcp-rag-agent/releases/tag/v0.5.1)** · [What’s new](#whats-new) · [128 GB deployment](docs/DEPLOY_128GB_EN.md)
 
 <a id="preview"></a>
 
@@ -124,6 +124,18 @@ The green **当前启用** (active) badge in the saved embedding models list ide
 
 > Each installation starts empty. Supply your own models, credentials and documents. The public model allowlist starts empty. [MinerU](docs/DEPLOY_128GB_EN.md#pdf) and [web search](docs/DEPLOY_128GB_EN.md#web-search) have no preset endpoints. Parsing requires your service, token file and an explicit library scope. Search requires your SearXNG instance and administrator approval. The frontend demo calls neither service.
 
+<a id="whats-new"></a>
+
+## v0.5.1 · More natural replies and better source checks
+
+**Ask for the wording you need.** Try “Write a friendly two-sentence reminder for our group to meet in the lobby at 3 pm on Friday.” The workspace drafts a message you can send to the group. Follow up with “Make it 4 pm and keep the rest” to change the time while keeping the tone and format.
+
+**Look for evidence in both files.** Ask “Which crops appear in both the spring and autumn planting plans?” If the first search finds only the spring plan, the workspace can check the autumn plan separately within your existing permissions. If a passage is still missing, the answer explains what the available material supports and identifies the gap. Selecting a group alone keeps the search focused on the question.
+
+**See what the web results support.** With [web search enabled](docs/DEPLOY_128GB_EN.md#web-search), a first pass may cover only one part of a question. The workspace can select a second public topic from your exact words and review it separately before searching again. It checks links in the answer against the results and flags unverified addresses.
+
+**Check the details as you read.** The streamed answer keeps explicitly marked drafts out of the main text. For source-based arithmetic, the workspace checks the inputs and computes the result. Open the citation to confirm the units, conditions and surrounding passage.
+
 ## 🧭 From files to citations
 
 ```mermaid
@@ -163,6 +175,8 @@ Reopen a long answer to inspect its final citation. Follow-up questions recheck 
 <a id="benchmarks"></a>
 
 ## v0.5 from upload to the first verified answer
+
+These measurements come from the [v0.5 performance release](https://github.com/Wyatt-Happy/mcp-rag-agent/releases/tag/v0.5) and provide context for document processing and single-host deployment.
 
 **December 22, 2026 · Isolated comparisons using the same underlying implementation.** The runs used synthetic inputs. The GitHub release package was not benchmarked separately. On one DGX Spark, the optimized version reached Q&A readiness sooner in all four pairs. Once answer generation was included, it was faster in two pairs and slower in two.
 

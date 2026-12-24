@@ -11,6 +11,9 @@ from collections.abc import Callable, Iterable
 from collections.abc import Set as AbstractSet
 from typing import Protocol
 
+from .answer_review import ANSWER_REVIEW, GOAL_REVIEW, WebLinkStream, verified_links
+from .answer_visibility import strip_private_blocks
+from .calculation import ARITHMETIC
 from .gateway import GatewayError, _json_object
 
 INTENT_RETRIEVE, INTENT_REUSE, INTENT_DIRECT, INTENT_WEB = 'retrieve', 'reuse', 'direct', 'web'
@@ -18,11 +21,15 @@ INTENT_WORDS = {'检索': INTENT_RETRIEVE, '沿用': INTENT_REUSE, '直接': INT
 INTENT_MAX_TOKENS = 64
 REFUSAL = '无法根据已授权证据确定。'
 
-_MARKER = re.compile(r'[\[［【]\s*(\d{1,3}(?:\s*[,，、]\s*\d{1,3})*)\s*[\]］】]')
+_MARKER_PATTERN = r'[\[［【]\s*{}\s*[\]］】]'
+_MARKER_NUMBERS = r'\d{1,3}(?:\s*[,，、]\s*\d{1,3})*'
+_MARKER = re.compile(_MARKER_PATTERN.format(f'({_MARKER_NUMBERS})'))
 _OPENERS = '[［【'
 _PARTIAL_MARKER = re.compile(r'[\[［【][\d\s,，、]*\Z')
 _THINK = re.compile(r'<think>.*?</think>', re.DOTALL)
-_MEASUREMENT_SENTENCE_END = re.compile(r'((?:[。！？!?；;\n]+|\.(?=\s|$))(?:[ \t]*\[\d{1,3}\])*)')
+_MEASUREMENT_SENTENCE_END = re.compile(
+    r'((?:[。！？!?；;\n]+|\.(?=\s|$|[\[［【]))(?:[ \t]*' + _MARKER_PATTERN.format(_MARKER_NUMBERS) + r')*)'
+)
 _MIXED_LITERAL = str.maketrans('<>[]［］【】\\`$*|', '＜＞〔〕〔〕〔〕＼｀＄＊｜')
 
 
@@ -83,11 +90,11 @@ def cited_prompt(question: str, evidence: str, memory: object = (), *, web: bool
             '不得把不同条件拼接或省略为更宽泛的结论。'
             '原文中的应、宜、可、不得须按原意保留，不把建议写成必须，也不把禁止写成可选。'
             '若所给资料不足以完整确定某个数值的适用条件，省略该数值并说明条件依据不足，'
-            '不要猜测或删掉条件。'
+            '不要删掉条件，也不要猜测。'
             '若本题涉及条件判定，先列出各项条件的有据结果，最后给出一个综合判断。'
             '逐项核对原文的比较方向、负号、单位、等于边界及“同时/任一”，把无法核验的项与不满足的项分开。'
             '不保留相反的早期结论，不输出“结论修正”过程。不得把满足某条判据扩大为安全、许可或工程批准。'
-            '回答前按问题中的要求逐项核对：主体、动作、时点、条件和每个比较对象，'
+            + ANSWER_REVIEW +
             '只回答本项任务，已问的要求不能用相近话题替代；每项给出有据结论或具体资料缺口，'
             '不要为了简洁省去问题明确要求的动作。'
             '在用到资料的句子末尾标注来源编号，例如[1]或[1][3]。'
@@ -129,7 +136,7 @@ def _mixed_prose(value: str, *, keep_literal_markers: bool = False) -> str:
 
 
 def render_mixed_answer(raw: object, sources: Iterable[object], *, business: bool = True,
-                        excerpts_only: bool = False) -> str:
+                        excerpts_only: bool = False, web_urls: Iterable[str] | None = None) -> str:
     """Only verified verbatim excerpts carry a source number."""
     normalized = [' '.join((json.dumps(source, ensure_ascii=False) if isinstance(source, dict) else source).split())
                if isinstance(source, (str, dict)) else '' for source in sources]
@@ -156,8 +163,14 @@ def render_mixed_answer(raw: object, sources: Iterable[object], *, business: boo
                    else '本轮已取得资料，模型未能生成可核对的综合答复。')
         return message + ('\n\n**原文备查**\n' + '\n'.join(references) if references else '')
 
-    facts = _mixed_prose(data['facts']) if business and not excerpts_only else ''
-    analysis = _mixed_prose(data['analysis']) if not excerpts_only else ''
+    urls = tuple(web_urls) if web_urls is not None else None
+
+    def prose(value: str) -> str:
+        visible = strip_private_blocks(value)
+        return _mixed_prose(verified_links(visible, urls) if urls is not None else visible)
+
+    facts = prose(data['facts']) if business and not excerpts_only else ''
+    analysis = prose(data['analysis']) if not excerpts_only else ''
     references = []
     seen: set[tuple[int, str]] = set()
     rejected = False
@@ -180,10 +193,11 @@ def render_mixed_answer(raw: object, sources: Iterable[object], *, business: boo
         sections.append('**业务回执**\n' + facts)
     if references:
         sections.append('**原文依据**\n' + '\n'.join(references))
-    if analysis:
+    if analysis and (not rejected or references):
         sections.append('**综合说明**\n' + analysis)
     if rejected:
-        sections.append('部分引文无法按编号核对，已略去对应引用。')
+        sections.append('部分引文无法按编号核对，已略去对应引用。' if references else
+                        '引文无法按编号核对，已略去未核实的综合说明。')
     return '\n\n'.join(sections) or '本轮未生成可核对的答复。'
 
 
@@ -219,7 +233,7 @@ def direct_prompt(question: str, memory: object = (), *, allow_general: bool = T
         '用户这条消息不需要查找资料，请用自然的中文回应，满足用户的篇幅要求。'
         '不得陈述任何工程事实、数字、标准条款或文件内容；如果用户其实在询问资料中的内容，'
         '请提示他直接提出具体问题，以便检索资料后回答。')
-    return assistant + policy + history + '\n用户消息：' + question
+    return assistant + policy + (ANSWER_REVIEW + ARITHMETIC if allow_general else '') + history + '\n用户消息：' + question
 
 
 def intent_prompt(question: str, memory: object = (), *, web: bool = False) -> str:
@@ -231,7 +245,7 @@ def intent_prompt(question: str, memory: object = (), *, web: bool = False) -> s
             '沿用——针对上一轮回答的追问、展开、改写或换格式，用上一轮的资料即可；\n'
             + web_option +
             '直接——寒暄、致谢、询问你能做什么等与资料无关的消息。\n'
-            '拿不准时输出：检索' + history + '\n本轮消息：' + question)
+            + GOAL_REVIEW + '拿不准时输出：检索' + history + '\n本轮消息：' + question)
 
 
 def parse_intent(text: object, *, has_history: bool, web: bool = False) -> str | None:
@@ -265,7 +279,7 @@ class CitedStream:
     """
 
     def __init__(self, evidence_count: int, *, allow_uncited: bool = False,
-                 calculations: StreamTransform | None = None):
+                 calculations: StreamTransform | None = None, web_urls: Iterable[str] | None = None):
         self.evidence_count = evidence_count
         self.allow_uncited = allow_uncited
         self.omitted_refusal = False
@@ -274,6 +288,7 @@ class CitedStream:
         self.pending = ''
         self.held = ''
         self.calculations = calculations
+        self.links = WebLinkStream(web_urls) if web_urls is not None else None
         self.math_end = ''
 
     def restore_prefix(self, cited: Iterable[int], math_end: str) -> None:
@@ -295,12 +310,17 @@ class CitedStream:
         return ''.join(output)
 
     def feed(self, text: str) -> str:
+        if self.links is not None:
+            text = self.links.feed(text)
         self.pending += self.calculations.feed(text) if self.calculations is not None else text
         return self._normalize()
 
     def finish(self) -> str:
+        tail = self.links.feed('', final=True) if self.links is not None else ''
         if self.calculations is not None:
-            self.pending += self.calculations.feed('', final=True)
+            self.pending += self.calculations.feed(tail, final=True)
+        else:
+            self.pending += tail
         return self._normalize(final=True)
 
     def _await_refusal_prefix(self, final: bool) -> bool:
@@ -394,9 +414,24 @@ def claims_for(answer: str, display_number: int) -> list[str]:
 
 
 def retain_verified_measurements(prose: str, known_measurements: AbstractSet[str],
-                                 measures: Callable[[str], AbstractSet[str]]) -> tuple[str, bool]:
-    """Keep each segment whose measured values all occur in the supplied sources."""
+                                 measures: Callable[[str], AbstractSet[str]], *,
+                                 by_source: Iterable[AbstractSet[str]] = ()) -> tuple[str, bool]:
+    """A cited value must be supported by its own sources, not a nearby result."""
+    sources = tuple(by_source)
+    prose = strip_private_blocks(prose)
     parts = _MEASUREMENT_SENTENCE_END.split(prose)
     segments = [text + ending for text, ending in zip(parts[::2], parts[1::2])] + parts[-1:]
-    retained = [segment for segment in segments if measures(segment) <= known_measurements]
+
+    def verified(segment: str) -> bool:
+        values = measures(segment)
+        if not values:
+            return True
+        refs = {int(n) for marker in _MARKER.findall(segment) for n in re.findall(r'\d+', marker)}
+        if sources and refs:
+            if not all(1 <= n <= len(sources) for n in refs):
+                return False
+            return all(any(value in sources[n - 1] for n in refs) for value in values)
+        return values <= known_measurements
+
+    retained = [segment for segment in segments if verified(segment)]
     return ''.join(retained), len(retained) < len(segments)

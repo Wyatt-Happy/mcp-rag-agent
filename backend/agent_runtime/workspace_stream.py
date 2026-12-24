@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from time import monotonic
 from typing import Protocol
 
+from .answer_visibility import AnswerVisibility
+
 
 class Reasoning(Protocol):
     flush_at: float | None
@@ -143,6 +145,7 @@ class ModelStream:
         flush_after = 0.
         heartbeat = check_after = self.clock() + 1
         attempt_start = len(delivered)
+        visibility = None if private or calculation else AnswerVisibility()
 
         def send_reasoning(payloads: Iterable[object]) -> Iterator[object]:
             nonlocal heartbeat
@@ -189,6 +192,8 @@ class ModelStream:
                     buffer.clear()
                     size = chars = 0
                     reset()
+                    if visibility is not None:
+                        visibility = AnswerVisibility()
                     yield from self._retry()
                     continue
                 now = self.clock()
@@ -220,7 +225,11 @@ class ModelStream:
                     size += len(part.encode('utf-8'))
                     if response_limit is not None and size > response_limit:
                         raise RuntimeError('invalid_model_response')
-                    text = part if private else feed(part)
+                    # Charge the raw response, then filter before citations or
+                    # any host state can observe a private draft.
+                    text = part if visibility is None else visibility.feed(part)
+                    if text and not private:
+                        text = feed(text)
                     if text:
                         if not buffer:
                             flush_after = self.clock() + batch_seconds
@@ -245,6 +254,8 @@ class ModelStream:
             self.authorize()
             yield from send_reasoning(reasoning.finish())
             self.authorize()
+            if visibility is not None and (tail := visibility.finish()):
+                buffer.append(feed(tail))
             return ''.join(buffer)
         finally:
             self.close()

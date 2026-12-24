@@ -12,6 +12,7 @@ from collections.abc import Callable, Collection, Sequence
 from pathlib import PurePath
 from typing import Any
 
+from .answer_review import GOAL_REVIEW
 from .capabilities import QUERY_LIMIT, public_query_parts
 
 Task = dict[str, Any]
@@ -67,6 +68,7 @@ def plan_schema(*, history_size: int, previous: bool, business: bool,
         fields['public_query'] = {'anyOf': fragments}
         if business:
             fields['web'] = flag
+            fields['public_alternative'] = text
     if business:
         fields.update(business=flag, original_span=text)
     if document_version_ids:
@@ -105,6 +107,7 @@ def plan_prompt(question: str, memory: Sequence[Turn] = (), *, web: bool = False
                 '或最多三个片段组成的数组。用户此轮只用了代词时，可以从同一对话中较早的用户问题复制公开对象名，'
                 '并配合本轮公开主题。片段必须逐字复制用户问题，不可来自助手回复、用户未公开的材料或工具回执。'
                 '选择最短且信息足够的公开对象、主题及必要地点或日期。无需把用户要回答的每个字段都拼作检索词。'
+                '若另有独立公开目标，可在public_alternative填一段本轮用户原话作为备选，否则省略。'
                 '不发送内部文件名、系统字段、工单号、个人信息、凭据或其他内部上下文。' if web else '') +
                 '纯业务查询用direct并设business=true，同时需要制度、规则、手册或标准原文时用retrieve并设business=true。'
                 '仅需内部文件时用retrieve，business省略。纯知识、创作和改写用direct，business省略。'
@@ -126,7 +129,7 @@ def plan_prompt(question: str, memory: Sequence[Turn] = (), *, web: bool = False
             '历史为空，没有可继承的轮次。只处理当前消息，conversation_action填answer_current。'
             '普通任务context为0。确实缺少指代对象才填"missing"。'
             if not memory and not previous_question else '')
-        output_guide = (
+        output_guide = GOAL_REVIEW + (
             '文件库已接入，可直接读取当前授权文件。用户要列出库内文件、逐份介绍内容或用途时，'
             '即使没有给清单或没有明说是哪个库，也只安排一项 intent=inventory，由系统逐份读原文。'
             '不要索要清单、拆成多项、选部分版本或查业务系统。后续仅补充资料范围时，承接原任务，'
@@ -178,7 +181,7 @@ def plan_prompt(question: str, memory: Sequence[Turn] = (), *, web: bool = False
             + ('无安全公开片段则将public_query填null。' if business_tools is not None else
                'web任务的public_query直接复制本轮消息（接续时为原问题）中的连续公开片段，字符顺序和空格完全一致。'
                '片段须排除私有名称、资料、引文和历史内容，无安全片段用null；其他意图也用null。') +
-            '例如“今天深圳的气温再查内部台账”取“今天深圳的气温”；任何重写会被丢弃。' if web else
+            '若只查文件内容，不额外联网。需要独立验证外部状态时，仅选公开部分，任何重写会被丢弃。' if web else
             '当前无法核实外部实时信息，保留原问题交给direct说明限制，不改查内部资料。') +
             '默认给出答案，包括通用说明、声明假设、按条件分别回答。'
             '逐项判断clarification。只有关键结论取决于用户能补充的缺失信息才追问。'
@@ -229,7 +232,7 @@ def public_task(task: Task) -> Task:
     return {key: value for key, value in task.items()
             if key not in {'kind', 'depends_on', 'clarification', 'public_query', 'web', 'business', 'original_span',
                            'document_version_ids', 'context', 'context_digest', 'resume_action', 'calculation',
-                           'inventory'}}
+                           'inventory', 'public_alternative'}}
 
 
 def document_calculation(task: Task) -> bool:
@@ -350,7 +353,7 @@ def _validated_plan(value: object, question: str, *, has_history: bool, web: boo
     if business:
         optional.update({'business', 'original_span'})
         if web:
-            optional.add('web')
+            optional.update({'web', 'public_alternative'})
     tasks = []
     for index, item in enumerate(value['tasks'], 1):
         if (not isinstance(item, dict) or not required <= item.keys() or item.keys() - required - optional
@@ -419,6 +422,11 @@ def _validated_plan(value: object, question: str, *, has_history: bool, web: boo
                     task['web'] = True
                     if parts:
                         task['public_query'] = parts
+                        if 'public_alternative' in item and original == question and not dependencies:
+                            from .web_sources import public_alternative
+                            alternative = public_alternative(item['public_alternative'], question)
+                            if alternative and all(public_alternative(p, question) for p in parts):
+                                task['public_alternative'] = alternative
             elif (intent == INTENT_WEB and isinstance(query, str) and 1 <= len(query.strip()) <= QUERY_LIMIT
                     and query.strip().isprintable() and query.strip() in original):
                 task['public_query'] = query.strip()
