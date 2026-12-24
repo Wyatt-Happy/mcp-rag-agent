@@ -3,9 +3,15 @@ from typing import Any
 
 # phase -> public role, minimum and maximum count, localized receipt.
 _PHASES = {
-    "plan": ("orchestrator", 2, 8, "已拆成 {count} 项，先处理条件齐备的部分。"),
+    "plan": ("orchestrator", 2, 32767, "已拆成 {count} 项，先处理条件齐备的部分。"),
     "compare": ("orchestrator", 0, 0, "我会分别核对资料，再整理差异。"),
-    "inspect": ("orchestrator", 0, 0, "我会分阶段核对这项任务需要的信息。"),
+    "inspect": ("orchestrator", 0, 0, "我在核对这项任务需要的信息。"),
+    "direct": ("orchestrator", 0, 0, "我在整理答复。"),
+    "inventory": ("orchestrator", 0, 0, "我会按文件分批整理，每批附上对应出处。"),
+    "lookup": ("orchestrator", 0, 0, "我会先核对可用资料，再根据原文回答。"),
+    "reuse": ("orchestrator", 0, 0, "我会重新核对上一轮用到的资料。"),
+    "recall": ("orchestrator", 0, 0, "我在核对之前的提问。"),
+    "resume": ("orchestrator", 0, 0, "已收到补充，继续处理这一项。"),
     "followup": ("orchestrator", 0, 0, "根据前面的查询结果，正在补查关联信息。"),
     "mixed": ("orchestrator", 0, 0, "这次需要结合多种来源，我会分别核对。"),
     "evidence": ("document", 1, 1000000, "已核验 {count} 段可引用的原文。"),
@@ -23,10 +29,16 @@ _PHASES = {
     "web": ("web", 1, 1000000, "已取得 {count} 条公开搜索结果，尚需核对。"),
     "web_failed": ("web", 0, 0, "这次公开搜索未取得可用结果。"),
     "review": ("orchestrator", 1, 8, "首次检索未命中，正在同一范围内换个角度补查。"),
-    "summary": ("orchestrator", 1, 8, "正在汇总前面 {count} 项的结果。"),
+    "supplement": ("document", 1, 16, "还有 {count} 份指定资料缺少原文，正在单独补查。"),
+    "gap": ("document", 1, 16, "仍有 {count} 份指定资料未取得可核对的原文。"),
+    "summary": ("orchestrator", 1, 32767, "正在汇总前面 {count} 项的结果。"),
+    "check": ("verify", 0, 0, "正在对照原问题核对各项结果。"),
+    "adjust": ("orchestrator", 0, 0, "上一项发现了新线索，已调整下一步查询。"),
+    "add": ("orchestrator", 0, 0, "有一项要求还缺依据，已安排补查。"),
+    "unresolved": ("verify", 0, 0, "仍有内容未能核实，已保留可确认的结果。"),
 }
-_DEGRADED = {"empty", "unavailable", "conflict", "missing", "partial", "blocked",
-             "tool_empty", "tool_failed", "web_failed", "no_live_read"}
+_DEGRADED = {"empty", "unavailable", "conflict", "missing", "partial", "blocked", "gap",
+             "tool_empty", "tool_failed", "web_failed", "no_live_read", "unresolved"}
 _UNITS = {"files": ("document", "份文件"), "rows": ("verify", "行数据"),
           "pages": ("document", "页原文"), "items": ("orchestrator", "项记录")}
 PUBLIC_STAGES = frozenset(_UNITS)
@@ -40,7 +52,7 @@ def to_activity(payload: object, sequence: int) -> dict[str, Any] | None:
     phase, count, task = payload["phase"], payload["count"], payload.get("task_id")
     if type(phase) is not str or type(count) is not int:
         return None
-    if "task_id" in payload and (type(task) is not int or not 1 <= task <= 8):
+    if "task_id" in payload and (type(task) is not int or not 1 <= task <= 32767):
         return None
     if phase in _UNITS:
         total = payload.get("total")
@@ -60,8 +72,12 @@ def to_activity(payload: object, sequence: int) -> dict[str, Any] | None:
             **({"task_id": task} if task is not None else {})}
 
 
-def milestone(phase: str, count: int = 0, task_id: int | None = None) -> dict[str, Any]:
-    payload = {"phase": phase, "count": count, **({"task_id": task_id} if task_id is not None else {})}
+def milestone(phase: str, count: int = 0, task_id: int | None = None, *, total: int | None = None) -> dict[str, Any]:
+    payload: dict[str, Any] = {"phase": phase, "count": count}
+    if task_id is not None:
+        payload["task_id"] = task_id
+    if total is not None:
+        payload["total"] = total
     if to_activity(payload, 1) is None:
         raise ValueError("Invalid milestone")
     return payload

@@ -12,6 +12,7 @@ import {
   isConversationReasoningEvent,
   isConversationRunArtifacts,
   normalizeRunArtifacts,
+  partitionTurnArtifacts,
   businessToolToActivity,
   businessRefreshToActivity,
 } from './src/features/conversation/conversationArtifacts.ts'
@@ -221,7 +222,8 @@ test('thinking frames require exact fields and UTF-8 framing while snapshots pre
   assert.equal(isConversationReasoningEvent({ ...delta, text: '😀'.repeat(4097) }), false)
   assert.equal(isConversationReasoningEvent({ ...delta, step_id: 'intent' }), false)
   assert.equal(isConversationReasoningEvent({ ...delta, elapsed_ms: 0 }), false)
-  assert.equal(isConversationReasoningEvent({ ...delta, task_id: 5 }), false)
+  assert.equal(isConversationReasoningEvent({ ...delta, task_id: 5 }), true)
+  assert.equal(isConversationReasoningEvent({ ...delta, task_id: 32768 }), false)
   assert.equal(isConversationReasoningEvent({ step_id: 'answer_generation', status: 'done', elapsed_ms: 0 }), true)
   const step = { step_id: 'answer_generation', status: 'completed', elapsed_ms: 10,
     reasoning: '思考', reasoning_status: 'done', reasoning_elapsed_ms: 4 }
@@ -324,7 +326,7 @@ test('business only intent uses a completed MCP receipt, never a narrator, an un
   assert.match(view.text(), /直接回答/)
 })
 
-test('stage reports keep the mixed event order outside folded tasks and survive completion', async t => {
+test('each task keeps its tool events and reports in order, separate from global progress', async t => {
   const view = await mount(t, {
     tasks: [{ task_id: 1, title: '第一项', status: 'completed' }, { task_id: 2, title: '第二项', status: 'completed' }],
     activities: [report(2, { task_id: 2 }), report(3),
@@ -333,9 +335,11 @@ test('stage reports keep the mixed event order outside folded tasks and survive 
   })
   assertExpanded(view, true)
   const streams = () => view.nodes().filter(node => elementHasClass(node, 'stream-activities'))
-  assert.equal(streams().length, 1)
-  assert.match(vnodeText(streams()[0]), /阶段-2.*阶段-3.*assets\.lookup.*阶段-5/s)
-  assert.match(vnodeText(streams()[0]), /第二项 · 阶段-2/)
+  assert.equal(streams().length, 3)
+  assert.equal(vnodeText(streams()[0]).trim(), '阶段-3')
+  assert.match(vnodeText(streams()[1]), /assets\.lookup.*阶段-5/s)
+  assert.doesNotMatch(vnodeText(streams()[1]), /阶段-[23]/)
+  assert.equal(vnodeText(streams()[2]).trim(), '阶段-2')
   assert.match(view.text(), /业务查询 · 已完成/)
   assert.doesNotMatch(view.text(), /查资料 · 已完成/)
   assert.equal(view.nodes().filter(node => elementHasClass(node, 'stream-narrator')).length, 3)
@@ -353,17 +357,33 @@ test('stage reports keep the mixed event order outside folded tasks and survive 
   assertExpanded(view, true)
 })
 
-test('stage text uses the authorized task label while keeping model details collapsed', async t => {
+test('each task title appears separately from the report and model details stay collapsed', async t => {
   const view = await mount(t, {
     activities: [report(2, { task_id: 1, label: '第 1 项，已核验 2 段可引用的原文。', role: 'document' })],
     tasks: [{ task_id: 1, title: '核对交接要求', status: 'running' }, { task_id: 2, title: '汇总', status: 'pending' }],
     steps: [{ ...started('answer_generation'), task_id: 1, reasoning: 'private', reasoningStatus: 'streaming' }],
   })
-  assert.match(view.text(), /核对交接要求 · 已核验 2 段/)
+  assert.match(view.text(), /核对交接要求/)
+  assert.equal(vnodeText(findClass(view, 'stream-narrator')).trim(), '已核验 2 段可引用的原文。')
   assert.doesNotMatch(view.text(), /第 1 项，/)
   assert.match(view.text(), /查资料 · 进行中/)
   const detail = view.nodes().find(node => elementHasClass(node, 'timeline-step-row'))
   assert.equal(detail.props['aria-expanded'], false)
+})
+
+test('successful single answers fold narration and retain tool activity, incomplete ones stay open', async t => {
+  const receipt = businessToolToActivity({ task_id: 1, tool: 'assets.lookup', status: 'ok' }, 2)
+  const view = await mount(t, { historical: true, runStatus: 'completed', reduceMotion: true,
+    activities: [report(1, { task_id: 1 }), receipt, report(3, { task_id: 1, role: 'verify' }),
+      report(4, { task_id: 1 })] })
+  assertExpanded(view, false)
+  assert.match(view.text(), /已完成 · 1 项/)
+  assert.match(view.text(), /assets\.lookup.*阶段-3/s)
+  assert.doesNotMatch(view.text(), /阶段-[14]/)
+  view.props.activities.push(report(5, { task_id: 1, status: 'degraded' }))
+  await nextTick()
+  assertExpanded(view, true)
+  assert.match(view.text(), /阶段-1.*阶段-5/s)
 })
 
 test('a late report cancels the ordinary handoff timer and stays visible on replay', async t => {
@@ -393,12 +413,30 @@ test('replayed reports are open, render only the public label and can be collaps
   assertExpanded(view, false)
 })
 
+test('history checks ownership against the available plan and accepts legacy snapshots without one', () => {
+  const activities = [report(1), report(2, { task_id: 5 })]
+  const snapshot = { activities, steps: [], comparison: null, reasoning_deferred: false }
+  assert.equal(isConversationRunArtifacts(snapshot), true)
+  assert.equal(isConversationRunArtifacts(snapshot, 4), false)
+  assert.equal(isConversationRunArtifacts(snapshot, 5), true)
+  const tasks = Array.from({ length: 5 }, (_, i) => ({ task_id: i + 1 }))
+  const steps = [{ ...finished('retrieval', 10), task_id: 5 }]
+  const trace = partitionTurnArtifacts(tasks, steps, [...activities, report(3, { task_id: 6 })])
+  assert.deepEqual(trace.global, { activities: [activities[0]], steps: [] })
+  assert.deepEqual(trace.sections.map(s => s.activities), [[], [], [], [], [activities[1]]])
+  assert.deepEqual(trace.sections[4].steps, steps)
+  assert.equal(partitionTurnArtifacts([], steps, activities).global.steps, steps)
+  assert.equal(partitionTurnArtifacts(tasks.slice(0, 1), [], [report(1)]).sections.length, 0)
+})
+
 test('snapshot has independent bounded tool and stage quotas and a narrow report contract', () => {
   const tools = Array.from({ length: 40 }, (_, i) =>
     businessToolToActivity({ task_id: 1, tool: 'assets.lookup', status: 'ok' }, i + 1))
   const reports = Array.from({ length: 40 }, (_, i) => report(i + 41))
   const valid = activities => isConversationRunArtifacts({ activities, steps: [], comparison: null, reasoning_deferred: false })
   assert.equal(valid([...tools, ...reports]), true)
+  assert.equal(valid([...tools, ...reports, report(81, { task_id: 1 }),
+    businessToolToActivity({ task_id: 2, tool: 'assets.lookup', status: 'ok' }, 82)]), true)
   assert.equal(valid([...reports, report(81)]), false)
   assert.equal(valid([...tools, { ...tools[0], action_id: 'another' }]), false)
   assert.equal(valid([report(1), report(1)]), false)
@@ -441,7 +479,12 @@ test('dynamic narration, parallel dispatch, nested hop activities and on-demand 
 
 test('business_tool and business_refresh guards validate strictly and convert to activities', () => {
   assert.equal(isBusinessToolEvent({ task_id: 1, tool: 'workorder.detail', status: 'ok' }), true)
-  assert.equal(isBusinessToolEvent({ task_id: 5, tool: 'workorder.detail', status: 'ok' }), false)
+  const hop = { task_id: 5, tool: 'workorder.detail', status: 'ok', parent_sequence: 7 }
+  assert.equal(isBusinessToolEvent(hop), true)
+  assert.equal(isBusinessToolEvent({ ...hop, task_id: 32768 }), false)
+  assert.equal(isBusinessToolEvent({ ...hop, parent_sequence: 0 }), false)
+  assert.equal(businessToolToActivity(hop, 10).parent_action_id, 'bt:5:7')
+  assert.equal(businessToolToActivity(hop, 7).parent_action_id, undefined)
   assert.equal(isBusinessToolEvent({ task_id: 1, tool: 'workorder.detail', status: 'ok', extra: 1 }), false)
   assert.equal(isBusinessRefreshEvent({ task_id: 2, source_task_id: 1, tool: 'workorder.detail', status: 'ok' }), true)
   assert.equal(isBusinessRefreshEvent({ task_id: 2, source_task_id: 2, tool: 'workorder.detail', status: 'ok' }), false)

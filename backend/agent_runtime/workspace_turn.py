@@ -67,11 +67,21 @@ class TurnSchedule:
     recalled: bool = False
 
     def feedback(self, choice: bool | None, *, comparing: bool) -> bool:
-        if choice is not None:
-            return choice
-        return comparing or len(self.tasks) > 1 or any(
-            sum((bool(item.get('business')), bool(item.get('web')), item['intent'] == INTENT_RETRIEVE)) > 1
-            for item in self.tasks)
+        """Compatibility for hosts with a saved plan. A planner cannot mute delivery."""
+        return True
+
+    def opening(self, task: Task, *, comparing: bool = False) -> str:
+        """Describe the accepted objective. Tool usage is reported only after execution."""
+        if self.recalled:
+            return 'recall'
+        if comparing:
+            return 'compare'
+        if task.get('clarification') or task.get('business') or task.get('web'):
+            return 'inspect'
+        if task.get('inventory'):
+            return 'inventory'
+        return {INTENT_DIRECT: 'direct', INTENT_RETRIEVE: 'lookup', INTENT_REUSE: 'reuse'}.get(
+            task['intent'], 'inspect')
 
     def ready(self) -> Iterator[TurnStep]:
         for index, task in enumerate(self.tasks):
@@ -142,7 +152,8 @@ def enrich_prompt(rendered_prompt: str, *, synthesis: bool, report_groups: list[
         rendered_prompt += '\n本轮文档检索暂不可用。说明这个缺口，并继续回答已有依据可支持的部分。'
     if delivery is not None:
         rendered_prompt += (
-            '\n本条回复只交付以下任务及其明确依赖，不逐项回答原始消息中的其他请求。'
+            '\n本条回复只交付当前任务。前项结果已经展示，使用时只写本项所需的结论和依据，勿复述前项推导。'
+            '需要列算式时用乘号×和除号÷，保留单位，结果只写一次。'
             '通用说明、草稿和分条件结论应先给出能完成的正文，按需注明假设。'
             '不要用材料清单、追问或后续承诺代替本轮已经可以完成的交付。\n当前交付：'
             + json.dumps(delivery, ensure_ascii=False))

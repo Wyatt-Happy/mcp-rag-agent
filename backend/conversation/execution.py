@@ -66,7 +66,10 @@ class ExecutionHeartbeat:
     def finish(self, *, terminal=False):
         self.closed.set()
         try:
-            self.owned.update(lease_expires_at=timezone.now(), **({'checkpoint': {}} if terminal else {}))
+            # Release against the same database clock and precision used by
+            # stream_active() and the conditional heartbeat. A client clock
+            # ahead of the database must not keep a closed stream occupied.
+            self.owned.update(lease_expires_at=Now(), **({'checkpoint': {}} if terminal else {}))
         except DatabaseError as error:
             # The clock expires the previous heartbeat even if the database
             # cannot record that this worker has already exited.

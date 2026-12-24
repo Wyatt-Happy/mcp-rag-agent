@@ -1,3 +1,5 @@
+import { validTaskId, type TurnTask } from './turnTasks.ts'
+
 export type ConversationStepId = 'intent' | 'scope_resolution' | 'web_search' | 'retrieval' | 'evidence_validation' | 'answer_generation'
 export type IntentResult = 'retrieve' | 'reuse' | 'direct' | 'web' | 'mixed' | 'fallback' | 'failed' | 'ok'
 export type ConversationStepEvent = { step_id: ConversationStepId; status: 'started' | 'completed'; elapsed_ms: number; result?: IntentResult; task_id?: number }
@@ -37,7 +39,7 @@ export type ConversationActivity = {
   output_summary?: string
   reasoning?: string
 }
-export type BusinessToolEvent = { task_id: number; tool: string; status: string }
+export type BusinessToolEvent = { task_id: number; tool: string; status: string; parent_sequence?: number }
 export type BusinessRefreshEvent = { task_id: number; source_task_id: number; tool: string; status: string }
 export type ConversationRunArtifactsPayload = {
   steps: SnapshotStep[]
@@ -101,7 +103,7 @@ export function isConversationClarification(value: unknown): value is Conversati
   if (!exact(value, ['schema_version', 'request_id', 'revision', 'kind', 'question', 'options',
     'selection_min', 'selection_max', 'expires_at', ...(task ? ['task_id'] : []), ...(suggested ? ['suggestions'] : [])])
     || value.schema_version !== 1
-    || task && (value.kind !== 'missing_condition' || !positive(value.task_id) || Number(value.task_id) > 4)
+    || task && (value.kind !== 'missing_condition' || !validTaskId(value.task_id))
     || !requestId(value.request_id) || !positive(value.revision) || !text(value.question, 1)
     || !Array.isArray(value.options) || value.options.length > 20
     || typeof value.expires_at !== 'string' || !/(?:Z|[+-]\d{2}:\d{2})$/.test(value.expires_at)
@@ -129,7 +131,7 @@ export function isConversationClarification(value: unknown): value is Conversati
 export function isClarificationAnswerReceipt(value: unknown): value is ClarificationAnswerReceipt {
   const task = record(value) && 'task_id' in value
   return exact(value, ['run_id', 'request_id', 'revision', 'status', ...(task ? ['task_id'] : [])])
-    && (!task || positive(value.task_id) && Number(value.task_id) <= 4) && positive(value.run_id)
+    && (!task || validTaskId(value.task_id)) && positive(value.run_id)
     && requestId(value.request_id) && positive(value.revision) && value.status === 'queued'
 }
 export function isConversationStepEvent(value: unknown): value is ConversationStepEvent {
@@ -137,7 +139,7 @@ export function isConversationStepEvent(value: unknown): value is ConversationSt
   const decided = !!value && typeof value === 'object' && 'result' in value
   const task = !!value && typeof value === 'object' && 'task_id' in value
   return exact(value, ['step_id', 'status', 'elapsed_ms', ...(decided ? ['result'] : []), ...(task ? ['task_id'] : [])])
-    && (!task || positive(value.task_id) && Number(value.task_id) <= 4)
+    && (!task || validTaskId(value.task_id))
     && typeof value.step_id === 'string'
     && ['intent', 'scope_resolution', 'web_search', 'retrieval', 'evidence_validation', 'answer_generation'].includes(value.step_id)
     && (!decided || value.status === 'completed' && (
@@ -149,7 +151,7 @@ export function isConversationStepEvent(value: unknown): value is ConversationSt
 }
 export function isConversationReasoningEvent(value: unknown): value is ConversationReasoningEvent {
   if (!record(value) || value.step_id !== 'answer_generation'
-      || 'task_id' in value && (!positive(value.task_id) || value.task_id > 4)) return false
+      || 'task_id' in value && !validTaskId(value.task_id)) return false
   const fields = ['step_id', 'status', ...('task_id' in value ? ['task_id'] : [])]
   if (value.status === 'delta') {
     return exact(value, [...fields, 'text']) && typeof value.text === 'string'
@@ -184,16 +186,17 @@ const ACTIVITY_ALLOWED_KEYS = new Set([
 const ACTION_ID_RE = /^[A-Za-z0-9:._-]{1,80}$/
 
 export function isBusinessToolEvent(value: unknown): value is BusinessToolEvent {
-  return exact(value, ['task_id', 'tool', 'status'])
-    && positive(value.task_id) && value.task_id <= 4
+  return (exact(value, ['task_id', 'tool', 'status'])
+      || exact(value, ['task_id', 'tool', 'status', 'parent_sequence']) && positive(value.parent_sequence))
+    && validTaskId(value.task_id)
     && text(value.tool, 1, 120)
     && typeof value.status === 'string' && BUSINESS_STATUSES.has(value.status)
 }
 
 export function isBusinessRefreshEvent(value: unknown): value is BusinessRefreshEvent {
   return exact(value, ['task_id', 'source_task_id', 'tool', 'status'])
-    && positive(value.task_id) && value.task_id <= 4
-    && positive(value.source_task_id) && value.source_task_id < value.task_id
+    && validTaskId(value.task_id)
+    && validTaskId(value.source_task_id) && value.source_task_id < value.task_id
     && text(value.tool, 1, 120)
     && typeof value.status === 'string' && BUSINESS_STATUSES.has(value.status)
 }
@@ -208,6 +211,8 @@ export function businessToolToActivity(event: BusinessToolEvent, sequence: numbe
     : '业务查询未完成'
   return {
     action_id: `bt:${event.task_id}:${sequence}`,
+    ...(event.parent_sequence && event.parent_sequence < sequence
+      ? { parent_action_id: `bt:${event.task_id}:${event.parent_sequence}` } : {}),
     kind: 'mcp',
     role: 'mcp',
     label: `调用业务工具 ${event.tool}`,
@@ -274,43 +279,67 @@ export function isConversationActivityEvent(value: unknown, sequence?: number): 
   }
   if ('tool_name' in value && !text(value.tool_name, 1, 120)) return false
   if ('elapsed_ms' in value && !nonnegative(value.elapsed_ms)) return false
-  if ('task_id' in value && (!positive(value.task_id) || value.task_id > 4)) return false
+  if ('task_id' in value && !validTaskId(value.task_id)) return false
   if ('reasoning' in value && (typeof value.reasoning !== 'string' || !value.reasoning)) return false
   return typeof value.status === 'string' && ACTIVITY_STATUSES.has(value.status as ActivityStatus)
 }
 
-export function isConversationRunArtifacts(value: unknown): value is ConversationRunArtifactsPayload {
+// Legacy runs can lack a task list. Once a plan is present its task ids are contiguous.
+export function belongsToTurn(taskId: number | undefined, taskCount: number) {
+  return taskId === undefined || validTaskId(taskId) && (!taskCount || taskId <= taskCount)
+}
+
+export function isConversationRunArtifacts(value: unknown, taskCount = 0): value is ConversationRunArtifactsPayload {
   const hasActivities = record(value) && 'activities' in value
   const expectedKeys = ['steps', 'comparison', 'reasoning_deferred', ...(hasActivities ? ['activities'] : [])]
   if (!exact(value, expectedKeys) || typeof value.reasoning_deferred !== 'boolean'
-      || !Array.isArray(value.steps) || value.steps.length > 30
+      || !Array.isArray(value.steps)
       || value.comparison !== null && !isConversationComparison(value.comparison)) return false
   const seen = new Set<string>()
   for (const step of value.steps) {
-    if (!isSnapshotStep(step)) return false
+    // The fixed step vocabulary plus uniqueness bounds each task independently.
+    if (!isSnapshotStep(step) || !belongsToTurn(step.task_id, taskCount)) return false
     const key = `${step.task_id ?? 0}:${step.step_id}`
     if (seen.has(key)) return false
     seen.add(key)
     if (value.reasoning_deferred && step.reasoning !== undefined) return false
   }
   if (hasActivities) {
-    if (!Array.isArray(value.activities) || value.activities.length > ACTIVITY_GROUP_LIMIT * 2) return false
+    if (!Array.isArray(value.activities)) return false
     const seenActions = new Set<string>()
-    let reports = 0, lastReport = 0
+    const counts = new Map<string, number>()
+    let lastReport = 0
     for (const item of value.activities) {
-      if (!isConversationActivityEvent(item) || seenActions.has(item.action_id)) return false
+      if (!isConversationActivityEvent(item) || seenActions.has(item.action_id)
+          || !belongsToTurn(item.task_id, taskCount)) return false
+      const group = `${item.task_id ?? 0}:${item.kind === 'narration' ? 'reports' : 'tools'}`
+      const count = (counts.get(group) ?? 0) + 1
+      if (count > ACTIVITY_GROUP_LIMIT) return false
+      counts.set(group, count)
       if (item.kind === 'narration') {
         const id = Number(item.action_id.slice('report:'.length))
         if (id <= lastReport) return false
         lastReport = id
-        reports++
       }
       seenActions.add(item.action_id)
       if (value.reasoning_deferred && item.reasoning !== undefined) return false
     }
-    if (reports > ACTIVITY_GROUP_LIMIT || seenActions.size - reports > ACTIVITY_GROUP_LIMIT) return false
   }
   return true
+}
+export function partitionTurnArtifacts<T extends TurnTask>(tasks: T[] = [], steps: ConversationStep[] = [],
+  activities: ConversationActivity[] = []) {
+  // Single answers keep the original reactive arrays, including the unscoped plan.
+  const sections = tasks.length > 1
+    ? tasks.map(task => ({ task, steps: [] as ConversationStep[], activities: [] as ConversationActivity[] }))
+    : []
+  if (!sections.length) return { global: { steps, activities }, sections }
+  const global = { steps: [] as ConversationStep[], activities: [] as ConversationActivity[] }
+  // Keep source order inside each stream. A missing owner must never become a global event.
+  const owner = (id?: number) => id === undefined ? global : sections[id - 1]
+  for (const step of steps) owner(step.task_id)?.steps.push(step)
+  for (const item of activities) owner(item.task_id)?.activities.push(item)
+  return { global, sections }
 }
 export function normalizeRunArtifacts(payload?: ConversationRunArtifactsPayload): ConversationArtifacts {
   return {

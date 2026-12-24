@@ -9,7 +9,7 @@ from django.conf import settings
 from django.core import signing
 from django.test import SimpleTestCase
 
-from agent_runtime import workspace_plan
+from agent_runtime import workspace_delivery, workspace_plan
 from agent_runtime.answer_review import WebLinkStream, verified_claim
 from agent_runtime.answer_visibility import AnswerVisibility, strip_private_blocks
 from agent_runtime.execution import ExecutionSettings
@@ -30,6 +30,69 @@ def _notes(count):
 
 
 class WorkspaceAnswerTests(SimpleTestCase):
+    def test_staged_plan_keeps_independent_requests_and_only_earlier_dependencies(self):
+        rows = [{'title': name, 'question': f'Find the {name} date', 'intent': 'retrieve'}
+                for name in ('sowing', 'sprouting', 'transplant', 'harvest')]
+        rows.append({'title': 'Compare', 'question': 'Compare sowing and harvest',
+                     'intent': 'retrieve', 'depends_on': [4, 1, 4]})
+        original = '. '.join(row['question'] for row in rows)
+        plan, receipt = workspace_plan.choose_structured_plan(
+            json.dumps({'tasks': rows}), original, has_history=False, staged=True)
+        self.assertEqual(receipt['accepted_task_count'], 5)
+        self.assertEqual(plan[-1]['depends_on'], [1, 4])
+        rows[0]['depends_on'] = [2]
+        _, rejected = workspace_plan.choose_structured_plan(
+            json.dumps({'tasks': rows}), original, has_history=False, staged=True)
+        self.assertEqual(rejected['fallback_reason'], 'invalid_plan')
+
+    def test_only_the_current_request_supplies_verbatim_tool_arguments(self):
+        tasks = [{'task_id': 1, 'question': 'Check tray A1'}, {'task_id': 2, 'question': 'Check tray B2'}]
+        original = 'Check tray A1 and Check tray B2'
+        self.assertEqual(workspace_delivery.stage_inputs(original, tasks, tasks[0]), ('Check tray A1',))
+        tasks[1]['question'] = 'Check tray C3'
+        self.assertEqual(workspace_delivery.stage_inputs(original, tasks, tasks[1]), ())
+        replacement = {**tasks[0], 'resume_action': 'replace'}
+        self.assertEqual(workspace_delivery.stage_inputs(
+            original, tasks, replacement, supplement='Check tray D4'), ('Check tray D4',))
+
+    def test_pending_search_requires_a_verbatim_hint_from_the_completed_lookup(self):
+        original = 'Find the variety and check its seedling period'
+        tasks = [{'task_id': 1, 'intent': 'retrieve', 'question': 'Find the variety'},
+                 {'task_id': 2, 'intent': 'retrieve', 'question': 'check its seedling period'}]
+        proposal = {'action': 'refine', 'source': 1, 'target': 2, 'quote': 'T-14', 'goal': ''}
+
+        def decide(excerpts):
+            return workspace_delivery.next_step(json.dumps(proposal), original, tasks, {1}, excerpts,
+                                                current_id=1, allow_lookup=True)
+
+        self.assertEqual(decide({1: ['T-', '14']}).action, 'unresolved')
+        change = decide({1: ['The spring plan selects T-14.']})
+        self.assertEqual(change.action, 'adjust')
+        change.apply(tasks)
+        self.assertEqual(tasks[1]['query_hint'], 'T-14')
+        self.assertEqual(tasks[1]['followup_of'], 1)
+        self.assertNotIn('query_hint', workspace_plan.public_task(tasks[1]))
+
+    def test_followup_keeps_source_scope_and_cannot_repeat_or_invent_a_goal(self):
+        original = 'Find the variety and check its seedling period'
+        tasks = [{'task_id': 1, 'intent': 'retrieve', 'question': 'Find the variety',
+                  'document_version_ids': [7]}]
+        proposal = {'action': 'lookup', 'target': 1, 'source': 1, 'quote': 'T-14',
+                    'goal': 'check its seedling period'}
+
+        def decide(goal, allowed=True):
+            return workspace_delivery.next_step(
+                json.dumps({**proposal, 'goal': goal}), original, tasks, set(range(1, len(tasks) + 1)),
+                {1: ['Selected variety T-14']}, current_id=len(tasks), allow_lookup=allowed)
+
+        self.assertEqual(decide('find a supplier').action, 'unresolved')
+        self.assertEqual(decide(proposal['goal'], False).action, 'unresolved')
+        change = decide(proposal['goal'])
+        self.assertEqual(change.action, 'add')
+        change.apply(tasks)
+        self.assertEqual(tasks[1]['document_version_ids'], [7])
+        self.assertEqual(decide(proposal['goal']).action, 'unresolved')
+
     def test_inventory_request_cannot_enable_external_tools_or_select_a_subset(self):
         question = 'Prepare a guide to the seed collection notes.'
         task = {'question': question, 'title': 'Garden', 'intent': 'inventory',

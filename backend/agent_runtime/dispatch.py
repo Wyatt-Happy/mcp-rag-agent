@@ -17,7 +17,13 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.runtime import Runtime
 from langsmith import tracing_context
 
-from .answer_review import ANSWER_REVIEW, GOAL_REVIEW, PUBLIC_REVIEW, verified_claim, verified_links
+from .answer_review import (
+    ANSWER_REVIEW,
+    GOAL_REVIEW,
+    PUBLIC_REVIEW,
+    verified_claim,
+    verified_links,
+)
 from .answer_visibility import strip_private_blocks
 from .auth import Resource, Subject
 from .calculation import render_calculations
@@ -63,6 +69,7 @@ class _State(TypedDict, total=False):
     supplement: tuple[int, str, str]
     optional_link: int
     reporting: bool
+    review_single: bool
     answer: str
 
 
@@ -567,7 +574,7 @@ class Dispatcher:
                           or len(tasks) == 1 and not state["source_tasks"] and _graph_gap(row)
                           or row["status"] == "ok" and row["target"].startswith("tool:"))
         if (not state["adaptive"]
-                or (len(tasks) == 1 and not state["reporting"])):
+                or (len(tasks) == 1 and not state.get("review_single"))):
             return []
         return sorted(i for i, row in state["results"].items()
                       if row["status"] == "no_record" and row["target"] == "knowledge")
@@ -761,8 +768,7 @@ class Dispatcher:
                 prompt += "\n结合历史消解指代。仅续办未完成的部分，除非用户要求更新，不重复已经完成的查询。"
             if self.feedback:
                 run.report_requested = None
-                prompt += ("\n顶层可选布尔字段 feedback。若需要多步核对、综合多种信息或等待依赖，"
-                           "可设为 true 以汇报阶段结果。简单直答无需汇报。不要为汇报增加步骤。")
+                prompt += "\n只规划所需动作，执行进度由宿主根据真实结果汇报。"
             prompt += "\n\n" + json.dumps({"capabilities": allowed, "history": run.history,
                                           "question": run.question}, ensure_ascii=False, allow_nan=False)
             try:
@@ -790,15 +796,15 @@ class Dispatcher:
         tasks = await run.app._runner(self._propose)(run)
         if self.observe:
             self.observe(tuple(task["target"] for task in tasks))
-        reporting = self.feedback and bool(tasks) and (
-            run.report_requested if run.report_requested is not None else len(tasks) > 1)
+        reporting = self.feedback
         if reporting:
             if len(tasks) > 1:
                 await turn.report("plan", len(tasks))
             else:
-                await turn.report("inspect")
+                await turn.report("inspect" if tasks else "direct")
         return {"tasks": tasks, "results": {}, "source_tasks": [], "reviewed": False,
-                "adaptive": self.adaptive, "reporting": reporting, "coverage": self.review_coverage}
+                "adaptive": self.adaptive, "reporting": reporting, "coverage": self.review_coverage,
+                "review_single": run.report_requested is True}
 
     @staticmethod
     async def _perform(turn: _Turn, task: Record, records: dict[int, Record], number: int, notify: bool) -> Record:
@@ -1034,6 +1040,8 @@ class Dispatcher:
             collected.clear()
             collected.update((n, hits[n - 1]) for n in sorted(citations))
         await turn.progress("checking")
+        if state["reporting"] and not state["tasks"]:
+            await turn.report("done")
         return {"answer": text}
 
     async def execute(self, question: str, *, emit: Emit | None = None, actor: Subject | None = None,

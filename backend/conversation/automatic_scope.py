@@ -8,6 +8,7 @@ from pathlib import PurePath
 from threading import Event
 from time import monotonic
 
+from agent_runtime.workspace_plan import MAX_TASKS
 from agent_runtime.workspace_stream import ModelStream
 from django.conf import settings
 from django.db import transaction
@@ -48,6 +49,9 @@ AUTO_BOUNDS_V7 = {**AUTO_BOUNDS_V6, 'version': 'workspace-auto-bounds/v7',
 # Two understanding attempts plus, for each of four tasks, an initial and a
 # resumed tool plan (three 256-token dispatches and one 192-token assessment).
 AUTO_BOUNDS_V8 = {**AUTO_BOUNDS_V7, 'version': 'workspace-auto-bounds/v8', 'intent_token_budget': 8704}
+AUTO_BOUNDS_V9 = {**AUTO_BOUNDS_V7, 'version': 'workspace-auto-bounds/v9', 'task_limit': MAX_TASKS}
+AUTO_BOUNDS_V10 = {**AUTO_BOUNDS_V8, 'version': 'workspace-auto-bounds/v10', 'task_limit': MAX_TASKS}
+STAGED_BOUNDS = (AUTO_BOUNDS_V9['version'], AUTO_BOUNDS_V10['version'])
 COMPARE_BOUNDS = {**AUTO_BOUNDS_V4, 'version': 'workspace-compare-bounds/v1',
                   'task_limit': 1, 'answer_token_budget': 4096, 'intent_token_budget': 0}
 
@@ -58,11 +62,11 @@ def automatic_bounds(task_kind, question):
     # Freeze the same deployment budgets used by the direct search API.
     # Historical snapshots remain immutable, including their original deadlines.
     comparison = task_kind == 'compare'
-    qa_bounds = AUTO_BOUNDS_V8 if settings.MCP_RAG_DIALOGUE_AGENT_ENABLED else AUTO_BOUNDS_V7
+    qa_bounds = AUTO_BOUNDS_V10 if settings.MCP_RAG_DIALOGUE_AGENT_ENABLED else AUTO_BOUNDS_V9
     return {**(COMPARE_BOUNDS if comparison else qa_bounds),
             'answer_token_budget': 4096 if comparison else 8192,
             'intent_token_budget': 0 if comparison else qa_bounds['intent_token_budget'],
-            'task_limit': 1 if comparison else 4,
+            'task_limit': 1 if comparison else qa_bounds['task_limit'],
             'route_timeout_seconds': settings.MCP_RAG_EXECUTION_TIMEOUT_SECONDS,
             'branch_timeout_seconds': settings.MCP_RAG_SEARCH_BRANCH_TIMEOUT_SECONDS,
             'fanout_timeout_seconds': settings.MCP_RAG_SEARCH_FANOUT_TIMEOUT_SECONDS,
@@ -72,7 +76,8 @@ def automatic_bounds(task_kind, question):
 def provider_default_answer_length(run):
     return (run.scope_mode == 'auto'
             and run.scope_snapshot['bounds']['version'] in (
-                AUTO_BOUNDS_V5['version'], AUTO_BOUNDS_V6['version'], AUTO_BOUNDS_V7['version'], AUTO_BOUNDS_V8['version']))
+                AUTO_BOUNDS_V5['version'], AUTO_BOUNDS_V6['version'], AUTO_BOUNDS_V7['version'], AUTO_BOUNDS_V8['version'],
+                *STAGED_BOUNDS))
 
 
 def automatic_token_budget(bounds):
@@ -100,7 +105,9 @@ def validate_auto_bounds(bounds):
                 AUTO_BOUNDS_V5['version']: AUTO_BOUNDS_V5,
                 AUTO_BOUNDS_V6['version']: AUTO_BOUNDS_V6,
                 AUTO_BOUNDS_V7['version']: AUTO_BOUNDS_V7,
-                AUTO_BOUNDS_V8['version']: AUTO_BOUNDS_V8}.get(bounds.get('version'))
+                AUTO_BOUNDS_V8['version']: AUTO_BOUNDS_V8,
+                AUTO_BOUNDS_V9['version']: AUTO_BOUNDS_V9,
+                AUTO_BOUNDS_V10['version']: AUTO_BOUNDS_V10}.get(bounds.get('version'))
     if (maximums is None or set(bounds) != set(maximums)
             or any(not _scope_integer(value) for key, value in bounds.items()
                    if key not in {'version', 'intent_token_budget'})
@@ -149,7 +156,7 @@ def validate_scope_snapshot(scope_mode, snapshot):
     bounds = validate_auto_bounds(snapshot['bounds'])
     candidates = snapshot['candidates']
     permits_empty = snapshot['version'] == 1 and bounds['version'] in (
-        AUTO_BOUNDS_V6['version'], AUTO_BOUNDS_V7['version'], AUTO_BOUNDS_V8['version'])
+        AUTO_BOUNDS_V6['version'], AUTO_BOUNDS_V7['version'], AUTO_BOUNDS_V8['version'], *STAGED_BOUNDS)
     if (not isinstance(candidates, list) or len(candidates) > bounds['candidate_limit']
             or not candidates and not permits_empty
             or any(not isinstance(item, dict) or set(item) != AUTO_CANDIDATE_FIELDS

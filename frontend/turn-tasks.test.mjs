@@ -5,8 +5,19 @@ import { pathToFileURL } from 'node:url'
 import { stripTypeScriptTypes } from 'node:module'
 import { compileScript, compileTemplate, parse } from '@vue/compiler-sfc'
 import * as Vue from 'vue'
-import { validTurnTask } from './src/features/conversation/turnTasks.ts'
+import { applyTurnTask, validTaskId, validTurnTask, validTurnTasks } from './src/features/conversation/turnTasks.ts'
 import { isConversationClarification } from './src/features/conversation/conversationArtifacts.ts'
+
+test('a newly discovered fifth task must follow the existing contiguous plan', () => {
+  const pending = id => ({ task_id: id, title: 'Tray ' + id, question: 'Check tray ' + id,
+    intent: 'retrieve', status: 'pending' })
+  const plan = [1, 2, 3, 4].map(pending)
+  assert.equal(validTurnTasks(applyTurnTask(plan, pending(5))), true)
+  assert.equal(applyTurnTask(plan, pending(6)), null)
+  assert.equal(validTurnTasks([...plan, pending(4)]), false)
+  assert.equal(validTaskId(32767), true)
+  for (const id of [0, -1, 1.5, '5', 32768]) assert.equal(validTaskId(id), false)
+})
 
 test('the terminal task accepts long prose and validates every citation record', () => {
   const task = { task_id: 1, title: '长说明', question: '展开说明', status: 'completed',
@@ -238,14 +249,18 @@ test('SSE binds each report to its event, resets on restart, and ignores stale s
   assert.deepEqual(state.runActivities.value, [])
 })
 
-test('live tool saturation leaves all forty positions available for reports', async t => {
+test('live events retain the latest forty tools and latest forty reports independently', async t => {
   const f = await fixture(t), stream = await f.send(), state = f.app.state()
   for (let i = 1; i <= 41; i++) await stream.emit('business_tool', { task_id: 1, tool: 'assets.lookup', status: 'ok' }, i)
   for (let i = 42; i <= 82; i++) await stream.emit('activity', report(i), i)
   assert.equal(state.runActivities.value.length, 80)
-  assert.equal(state.runActivities.value[39].action_id, 'bt:1:40')
-  assert.equal(state.runActivities.value[40].action_id, 'report:42')
-  assert.equal(state.runActivities.value[79].action_id, 'report:81')
+  assert.equal(state.runActivities.value[0].action_id, 'bt:1:2')
+  assert.equal(state.runActivities.value[39].action_id, 'bt:1:41')
+  assert.equal(state.runActivities.value[40].action_id, 'report:43')
+  assert.equal(state.runActivities.value[79].action_id, 'report:82')
+  await stream.emit('activity', report(83, { task_id: 1 }), 83)
+  assert.equal(state.runActivities.value.length, 81)
+  assert.equal(state.runActivities.value.at(-1).action_id, 'report:83')
 })
 
 test('terminal redaction removes global and restricted reports but preserves the other task', async t => {

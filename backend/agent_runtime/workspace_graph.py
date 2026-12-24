@@ -423,6 +423,7 @@ class _UnderstandingState(TypedDict, total=False):
     tasks: list[Any]
     receipt: _Json
     attempt: int
+    retry: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -430,6 +431,7 @@ class _Interpreter:
     prompt: str
     max_tokens: int
     decode: Callable[[str, str | None], tuple[list[Any], _Json]]
+    staged: bool
 
 
 @cache
@@ -441,10 +443,16 @@ def _understanding_graph() -> CompiledStateGraph[
         response = interrupt({'kind': 'understand', 'prompt': retry + runtime.context.prompt,
                               'max_tokens': runtime.context.max_tokens, 'attempt': attempt})
         tasks, receipt = runtime.context.decode(*_model_reply(response))
-        return {'tasks': tasks, 'receipt': receipt, 'attempt': attempt}
+        reason = receipt.get('fallback_reason')
+        # A provider rejecting the schema can accept the plain protocol. For
+        # staged runs a rejected semantic plan must not cause a second full
+        # planning pass on the same prompt.
+        retry_allowed = reason == 'model_error' if runtime.context.staged else bool(reason)
+        return {'tasks': tasks, 'receipt': receipt, 'attempt': attempt,
+                'retry': attempt < 2 and retry_allowed}
 
     def route(state: _UnderstandingState) -> str:
-        return 'understand' if state['attempt'] < 2 and state['receipt'].get('fallback_reason') else END
+        return 'understand' if state['retry'] else END
 
     graph = StateGraph(_UnderstandingState, context_schema=_Interpreter)
     graph.add_node('understand', understand)
@@ -455,10 +463,11 @@ def _understanding_graph() -> CompiledStateGraph[
 
 def run_understanding_graph(
     prompt: str, max_tokens: int, decode: Callable[[str, str | None], tuple[list[Any], _Json]],
+    *, staged: bool = False,
 ) -> Generator[_Json, object, tuple[list[Any], _Json]]:
-    """Drive model interpretation and a single validation retry through the same host control."""
+    """Staged hosts retry provider errors only. Keep legacy interpretation recovery intact."""
     initial: _UnderstandingState = {'attempt': 0}
-    result = yield from _drive(_understanding_graph(), initial, _Interpreter(prompt, max_tokens, decode))
+    result = yield from _drive(_understanding_graph(), initial, _Interpreter(prompt, max_tokens, decode, staged))
     return result['tasks'], result['receipt']
 
 

@@ -7,6 +7,8 @@ from .automatic_scope import (
     AUTO_BOUNDS_V6,
     AUTO_BOUNDS_V7,
     AUTO_BOUNDS_V8,
+    AUTO_BOUNDS_V10,
+    STAGED_BOUNDS,
     document_title_key,
 )
 
@@ -48,17 +50,22 @@ BOUNDS_VERSION = 'workspace-auto-bounds/v3'
 def enabled(run):
     return (run.scope_mode == 'auto' and run.scope_snapshot.get('bounds', {}).get('version')
             in (BOUNDS_VERSION, 'workspace-auto-bounds/v4', AUTO_BOUNDS_V5['version'],
-                AUTO_BOUNDS_V6['version'], AUTO_BOUNDS_V7['version'], AUTO_BOUNDS_V8['version']))
+                AUTO_BOUNDS_V6['version'], AUTO_BOUNDS_V7['version'], AUTO_BOUNDS_V8['version'], *STAGED_BOUNDS))
 
 
 def structured_planning_enabled(run):
     return (run.scope_mode == 'auto' and run.task_kind != 'compare'
             and run.scope_snapshot.get('bounds', {}).get('version') in (
-                AUTO_BOUNDS_V6['version'], AUTO_BOUNDS_V7['version'], AUTO_BOUNDS_V8['version']))
+                AUTO_BOUNDS_V6['version'], AUTO_BOUNDS_V7['version'], AUTO_BOUNDS_V8['version'], *STAGED_BOUNDS))
 
 
 def dialogue_enabled(run):
-    return run.scope_mode == 'auto' and run.scope_snapshot.get('bounds', {}).get('version') == AUTO_BOUNDS_V8['version']
+    return (run.scope_mode == 'auto' and run.scope_snapshot.get('bounds', {}).get('version')
+            in (AUTO_BOUNDS_V8['version'], AUTO_BOUNDS_V10['version']))
+
+
+def staged_turn(run):
+    return run.scope_mode == 'auto' and run.scope_snapshot.get('bounds', {}).get('version') in STAGED_BOUNDS
 
 
 def next_prompt(original, task, completed, *, web=False):
@@ -104,7 +111,7 @@ def fail_running(run):
 
 def answer_reservation_estimate(reserved, task_count):
     """Preserve prior settlement costs, independently of actual provider output."""
-    return min(4096, reserved // task_count)
+    return max(1, min(4096, reserved // task_count))
 
 
 def dispatched_budget(run):
@@ -119,7 +126,7 @@ def dispatched_budget(run):
         raise ValueError('Invalid dispatched model budget')
     # New calls send only a reservation estimate. Older receipts used max_tokens.
     ordinary = bounds['route_token_budget'] + sum(amount for amount, recovery in amounts if not recovery)
-    if ordinary > run.token_budget:
+    if ordinary > run.token_budget and not staged_turn(run):
         raise ValueError('Dispatched model budget exceeded reservation')
     # Retry dispatches are recorded separately. Their upper bounds are
     # estimates, so the settled estimate cannot exceed the existing reservation.

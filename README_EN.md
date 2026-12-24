@@ -31,7 +31,7 @@
 
 **MCP RAG Agent** brings document search, streamed answers and an interactive knowledge graph into one workspace. Start with a browser demo or run the full stack on one machine. You create the administrator, choose the models and control which files each user can search.
 
-**[v0.5.1 · More natural replies and improved workspace search](https://github.com/Wyatt-Happy/mcp-rag-agent/releases/tag/v0.5.1)** · [What’s new](#whats-new) · [128 GB deployment](docs/DEPLOY_128GB_EN.md)
+**[v0.5.2 · Multi-step answers with progress and source checks](https://github.com/Wyatt-Happy/mcp-rag-agent/releases/tag/v0.5.2)** · [What’s new](#whats-new) · [128 GB deployment](docs/DEPLOY_128GB_EN.md)
 
 <a id="preview"></a>
 
@@ -125,6 +125,20 @@ The green **当前启用** (active) badge in the saved embedding models list ide
 > Each installation starts empty. Supply your own models, credentials and documents. The public model allowlist starts empty. [MinerU](docs/DEPLOY_128GB_EN.md#pdf) and [web search](docs/DEPLOY_128GB_EN.md#web-search) have no preset endpoints. Parsing requires your service, token file and an explicit library scope. Search requires your SearXNG instance and administrator approval. The frontend demo calls neither service.
 
 <a id="whats-new"></a>
+
+## v0.5.2 · Multi-step answers with progress and source checks
+
+> Which tomato variety did we choose in the spring plan? Check the growing guide for how long its seedlings need before transplanting. If we want to transplant on May 1, what’s the latest date we can sow?
+
+**Ask the whole question at once.** The workspace first looks up the variety, then uses the name or code from the plan to find the right passage in the guide. Once it has the seedling period, it can work back from May 1. The question determines how many steps are useful, so you can let the workspace plan the work.
+
+**Follow each answer back to its source.** Open the citation under the variety to see the spring plan. Open the one under the seedling period to check the growing guide. Even if both citations say `[1]`, each points to its own source. Tool activity and progress appear alongside the part of the answer they belong to.
+
+**See what still needs checking.** The workspace checks the results against your original request. It can use a verified passage to refine a pending search or follow up on a missing detail within your existing permissions. If the guide only gives the time to germination, the workspace can still report the variety and explain why it lacks enough evidence to calculate a sowing date.
+
+Ask just “Which variety did we choose?” and a successfully completed single answer folds its progress into an expandable summary. Older conversations remain readable. Previewing a citation still requires current access to the source.
+
+To try this example, use the [full workspace](docs/DEPLOY_128GB_EN.md) with your own models and documents. The browser demo uses simulated conversations. Upgrading from v0.5.1 requires no database migration. Update the frontend and backend together.
 
 ## v0.5.1 · More natural replies and better source checks
 

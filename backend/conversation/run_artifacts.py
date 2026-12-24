@@ -1,6 +1,6 @@
 """Owner-scoped projections of persisted conversation events."""
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from time import monotonic
 
 from django.db.models import Q
@@ -22,7 +22,7 @@ REASONING_EVENT_BYTES = 16_384
 # /artifacts/ requests must always return all authorized reasoning.
 REASONING_PAGE_BYTES = 262_144
 REASONING_BATCH_SECONDS = .12
-ACTIVITIES_MAX_PER_RUN = 40
+ACTIVITIES_PER_GROUP = 40
 REVOKED_CODES = {'access_revoked', 'cancelled_or_access_revoked', 'identity_disabled', 'source_deleted'}
 STEP_IDS = {'intent', 'scope_resolution', 'web_search', 'retrieval', 'evidence_validation', 'answer_generation'}
 
@@ -135,6 +135,8 @@ def _business_activity(kind, payload, sequence):
     display_status, detail = details[status]
     activity.update(action_id=f'bt:{task_id}:{sequence}', label=f'调用业务工具 {tool}',
                     detail=detail, status=display_status)
+    if 'parent_sequence' in payload:
+        activity['parent_action_id'] = f"bt:{task_id}:{payload['parent_sequence']}"
     return activity
 
 
@@ -235,18 +237,20 @@ def build_run_artifacts_map(user, runs, *, available_ids=None, include_activitie
             continue
         denied = business_hidden_tasks(user, run)
         if include_activities:
-            reports = tools = 0
+            groups = defaultdict(lambda: deque(maxlen=ACTIVITIES_PER_GROUP))
             for sequence, kind, payload in business_events:
                 if not _bounded_int(sequence, 1):
                     continue
-                if kind == 'milestone' and reports < ACTIVITIES_MAX_PER_RUN:
-                    report = report_activity(payload, sequence, denied)
-                    if report:
-                        artifacts['activities'].append(report)
-                        reports += 1
-                elif tools < ACTIVITIES_MAX_PER_RUN and business_activity_visible(kind, payload, denied):
-                    artifacts['activities'].append(_business_activity(kind, payload, sequence))
-                    tools += 1
+                if kind == 'milestone':
+                    activity = report_activity(payload, sequence, denied)
+                elif business_activity_visible(kind, payload, denied, sequence=sequence):
+                    activity = _business_activity(kind, payload, sequence)
+                else:
+                    continue
+                if activity:
+                    groups[activity.get('task_id'), kind == 'milestone'].append((sequence, activity))
+            artifacts['activities'] = [activity for _, activity in sorted(
+                item for group in groups.values() for item in group)]
         if complete and comparison is not None and not denied and _comparison_bound(comparison, run):
             artifacts['comparison'] = comparison
         for key in list(reasoning):

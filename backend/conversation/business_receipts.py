@@ -13,7 +13,6 @@ BUSINESS_RECEIPT_EVENT = 'business_receipt'
 BUSINESS_ACTIVITY_EVENTS = ('business_tool', 'business_refresh')
 _SIGNING_SALT = 'conversation.business.receipt/v1'
 _ALL_TASKS = range(1, MAX_TASKS + 1)
-_MAX_BINDING_EVENTS = 128
 _BUSINESS_ACTIVITY_STATUSES = {'ok', 'no_record', 'unavailable', 'denied', 'error'}
 _BUSINESS_TOOL_NAME = re.compile(r'[A-Za-z][A-Za-z0-9_-]{0,31}\.[A-Za-z][A-Za-z0-9_-]{0,31}')
 _SENSITIVE_EVENTS = {'answer', 'citation', 'clarification', 'comparison', 'completed', 'reasoning', 'task'}
@@ -59,10 +58,7 @@ def _read_bindings(run, *, through=None):
     rows = run.events.filter(event_type__in=(BUSINESS_RECEIPT_EVENT, 'business_tool'),
                              sequence__lte=run.last_event_sequence if through is None else through)
     try:
-        rows = list(rows.order_by('sequence').values_list('event_type', 'payload')[:_MAX_BINDING_EVENTS + 1])
-        if len(rows) > _MAX_BINDING_EVENTS:
-            return references, dependencies, True
-        for kind, payload in rows:
+        for kind, payload in rows.order_by('sequence').values_list('event_type', 'payload').iterator():
             if kind == 'business_tool':
                 if payload.get('status') == 'ok':
                     task = payload.get('task_id')
@@ -98,7 +94,9 @@ def _read_bindings(run, *, through=None):
 def read_business_receipts(run, *, through=None):
     """Return independently verified private selectors for the same run."""
     references, _, unprovable = _read_bindings(run, through=through)
-    return {task: [None] for task in _ALL_TASKS} if unprovable else dict(references)
+    if unprovable:
+        raise PermissionError('Business receipt cannot be verified')
+    return dict(references)
 
 
 def _business_visibility(user, run, *, through=None):
@@ -123,7 +121,7 @@ def _business_visibility(user, run, *, through=None):
     except Exception:
         denied = set(references)
     known = set(references)
-    for task in _ALL_TASKS:
+    for task in sorted(dependencies):
         required = dependencies[task]
         if required & denied or required - known:
             denied.add(task)
@@ -185,21 +183,30 @@ def business_artifacts_projection(artifacts, denied):
                   ]}
     if 'activities' in artifacts:
         projection['activities'] = []
-        allowed_parents = {f'task:{task_id}' for task_id in _ALL_TASKS if task_id not in denied}
         for activity in artifacts['activities']:
             if business_task_hidden(denied, activity.get('task_id')):
                 continue
-            if 'parent_action_id' in activity and activity['parent_action_id'] not in allowed_parents:
-                continue
+            if 'parent_action_id' in activity:
+                parent = activity['parent_action_id']
+                match = (re.fullmatch(r'(?:task:([1-9][0-9]{0,4})|bt:([1-9][0-9]{0,4}):[1-9][0-9]{0,15})',
+                                      parent) if isinstance(parent, str) else None)
+                if (not match or business_task_hidden(denied, int(match[1] or match[2]))
+                        or match[2] and int(match[2]) != activity['task_id']):
+                    continue
             projection['activities'].append(activity)
     return projection
 
 
-def business_activity_visible(kind, payload, denied):
+def business_activity_visible(kind, payload, denied, *, sequence=None):
     """Only admit status metadata with current access to both ends of a refresh."""
     fields = {'task_id', 'tool', 'status'}
     if kind == 'business_refresh':
         fields.add('source_task_id')
+    elif isinstance(payload, dict) and 'parent_sequence' in payload:
+        fields.add('parent_sequence')
+        if (type(sequence) is not int or type(payload['parent_sequence']) is not int
+                or not 0 < payload['parent_sequence'] < sequence < 2**53):
+            return False
     if (kind not in BUSINESS_ACTIVITY_EVENTS or not isinstance(payload, dict) or set(payload) != fields
             or not _task_id(payload['task_id']) or business_task_hidden(denied, payload['task_id'])
             or not isinstance(payload['tool'], str) or not _BUSINESS_TOOL_NAME.fullmatch(payload['tool'])
@@ -232,7 +239,8 @@ def business_event_payload(user, run, event):
             return None
         return report_activity(payload, event.sequence, business_hidden_tasks(user, run))
     if kind in BUSINESS_ACTIVITY_EVENTS:
-        return payload if business_activity_visible(kind, payload, business_hidden_tasks(user, run)) else None
+        return payload if business_activity_visible(
+            kind, payload, business_hidden_tasks(user, run), sequence=event.sequence) else None
     if kind not in _SENSITIVE_EVENTS:
         return payload
     denied = business_hidden_tasks(user, run)

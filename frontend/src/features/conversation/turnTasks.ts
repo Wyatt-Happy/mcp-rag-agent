@@ -5,7 +5,11 @@ export type TurnTask = {
   restart?: true
 }
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value)
-export function validTaskId(value: unknown): value is number { return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= 4 }
+// Task numbers are stored in a PositiveSmallIntegerField and start at one.
+const MAX_TASK_ID = 32767
+export function validTaskId(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= MAX_TASK_ID
+}
 export function validTurnTask(value: unknown): value is TurnTask {
   if (!record(value) || !validTaskId(value.task_id) || typeof value.title !== 'string' || !value.title.trim() || value.title.length > 200
     || typeof value.question !== 'string' || !value.question.trim() || value.question.length > 8000
@@ -22,8 +26,8 @@ export function validTurnTask(value: unknown): value is TurnTask {
       || (value.status === 'awaiting_input' || value.status === 'failed') && hasAnswer)
 }
 export function validTurnTasks(value: unknown): value is TurnTask[] {
-  return Array.isArray(value) && value.length <= 4 && value.every(validTurnTask)
-    && value.every((task, index) => task.task_id === index + 1)
+  return Array.isArray(value) && value.length <= MAX_TASK_ID
+    && value.every((task, index) => validTurnTask(task) && task.task_id === index + 1)
 }
 export function applyTurnTask(previous: TurnTask[], incoming: TurnTask): TurnTask[] | null {
   const old = previous.find(task => task.task_id === incoming.task_id)

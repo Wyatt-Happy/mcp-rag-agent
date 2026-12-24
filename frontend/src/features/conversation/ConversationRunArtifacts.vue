@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, useId, watch } from 'vue'
-import { hasBusinessOnlyReceipt } from './conversationArtifacts'
+import { hasBusinessOnlyReceipt, partitionTurnArtifacts } from './conversationArtifacts'
 import type {
   AgentRoleId,
   ConversationActivity,
@@ -35,6 +35,7 @@ const props = withDefaults(defineProps<{
   steps: ConversationStep[]
   comparison: ConversationComparison | null
   tasks?: TurnTask[]
+  plannedCount?: number
   activities?: ConversationActivity[]
   citations?: Record<string, unknown>[]
   runStatus?: string
@@ -58,7 +59,7 @@ const automaticOpen = ref(false)
 const manualOpen = ref<boolean | null>(null)
 const stepsExpanded = computed(() => manualOpen.value ?? automaticOpen.value)
 const taskOverrides = ref<Partial<Record<number, boolean>>>({})
-const openActivityIds = ref<Record<string, boolean>>({})
+const openActivityIds = ref(new Set<string>())
 const openStepReasoning = ref<Record<string, boolean>>({})
 const showAllEvidence = ref(false)
 const fullReasoning = ref(false)
@@ -71,10 +72,33 @@ const phase = computed(() => {
 const hasTrace = computed(() => props.steps.length > 0 || props.activities.length > 0 || props.tasks.length > 1)
 const reportCount = computed(() => props.activities.filter(item => item.kind === 'narration').length)
 const hasReports = computed(() => reportCount.value > 0)
+const reportedTasks = computed(() => new Set(props.activities.filter(item => item.kind === 'narration').map(item => item.task_id)))
 const activeStep = computed(() => props.steps.find(step => step.status === 'started'))
 const activeActivity = computed(() => props.activities.find(item => item.status === 'started'))
+// Each answer section receives its own task. A standalone history entry may
+// omit task 1. Never fold a mixed, interrupted or degraded trace into success.
+const sectionId = computed(() => props.tasks.length === 1 ? props.tasks[0].task_id : undefined)
+const singleCompleted = computed(() => {
+  const id = sectionId.value ?? 1
+  return phase.value === 'completed' && !props.comparison && props.tasks.length <= 1
+    && props.tasks.every(task => task.status === 'completed') && reportedTasks.value.has(id)
+    && props.steps.every(step => (!step.task_id || step.task_id === id) && step.status === 'completed')
+    && props.activities.every(item => (!item.task_id || item.task_id === id) && item.status === 'completed')
+})
+const planned = computed(() => (props.plannedCount ?? 0) > 1 && phase.value === 'completed'
+  && props.steps.every(step => step.status === 'completed' && !step.task_id)
+  && props.activities.every(item => item.status === 'completed' && !item.task_id))
+const displayedActivities = computed(() => {
+  if (!singleCompleted.value || sectionId.value) return props.activities
+  const reports = props.activities.filter(item => item.kind === 'narration')
+  // Keep the most informative receipt at its original position, along with
+  // every tool event. The answer and replay payload are never rewritten.
+  const last = [...reports].reverse().find(item => item.role !== 'orchestrator') ?? reports.at(-1)
+  return props.activities.filter(item => item.kind !== 'narration' || item === last)
+})
 const autoMode = computed(() => {
   if (!hasTrace.value) return 'empty'
+  if (singleCompleted.value || planned.value) return 'summary'
   if (hasReports.value) return 'reports'
   if (props.historical) return 'summary'
   if (phase.value === 'failed' || phase.value === 'cancelled') return 'interrupted'
@@ -87,7 +111,7 @@ watch([autoMode, () => props.reduceMotion], ([mode, reduced], previous, cleanup)
     automaticOpen.value = false
     manualOpen.value = null
     taskOverrides.value = {}
-    openActivityIds.value = {}
+    openActivityIds.value.clear()
     openStepReasoning.value = {}
     showAllEvidence.value = false
     fullReasoning.value = false
@@ -113,11 +137,10 @@ function toggleTimeline() {
 }
 function isStepReasoningOpen(step: ConversationStep) {
   if (!step.reasoning) return false
-  // Public reports stand on their own. Legacy details remain opt-in for this turn.
-  if (hasReports.value) return openStepReasoning.value[stepKey(step)] ?? false
-  if (step.reasoningStatus === 'streaming') return true
   const explicit = openStepReasoning.value[stepKey(step)]
   if (explicit !== undefined) return explicit
+  if (hasReports.value) return false
+  if (step.reasoningStatus === 'streaming') return true
   if (!props.historical && (phase.value === 'failed' || phase.value === 'cancelled')) return true
   return false
 }
@@ -134,18 +157,20 @@ function expandReasoning(step?: ConversationStep) {
 }
 function toggleActivity(actionId: string) {
   pinOpen()
-  openActivityIds.value[actionId] = !openActivityIds.value[actionId]
+  if (!openActivityIds.value.delete(actionId)) openActivityIds.value.add(actionId)
 }
+watch(() => props.activities, activities => {
+  for (const id of openActivityIds.value) {
+    if (!activities.some(item => item.action_id === id)) openActivityIds.value.delete(id)
+  }
+})
 function hasActivityDetails(item: ConversationActivity) {
   return Boolean(item.reasoning || item.input_summary || item.output_summary)
 }
 function activityLabel(item: ConversationActivity) {
-  if (!hasReports.value || !grouped.value || !item.task_id) return item.label
-  const task = props.tasks.find(task => task.task_id === item.task_id)
+  if (item.kind !== 'narration' || !item.task_id || (!props.tasks.length && !singleCompleted.value)) return item.label
   const prefix = `第 ${item.task_id} 项，`
-  const text = item.label.startsWith(prefix) ? item.label.slice(prefix.length) : item.label
-  // Use the authorized task title already shown in this same view.
-  return task && task.title.length <= 32 ? `${task.title} · ${text}` : prefix + text
+  return item.label.startsWith(prefix) ? item.label.slice(prefix.length) || item.label : item.label
 }
 
 const comparisonViews = [{ id: 'results', label: '对比结果' }, { id: 'review', label: '待核对清单' }] as const
@@ -234,6 +259,8 @@ const progress = computed(() => grouped.value
 const completedActivityCount = computed(() => props.activities.filter(item => item.kind !== 'narration' && item.status !== 'started').length)
 const title = computed(() => {
   if (phase.value === 'completed') {
+    if (planned.value) return `已拆分为 ${props.plannedCount} 项`
+    if (singleCompleted.value) return sectionId.value ? `第 ${sectionId.value} 项 · 已完成` : '已完成 · 1 项'
     if (hasReports.value) return `已完成 · ${reportCount.value} 条阶段汇报`
     if (measuredSteps.value.length) return `已完成 ${measuredSteps.value.length} 个步骤`
     if (completedActivityCount.value) return `已完成 · ${completedActivityCount.value} 次动态动作`
@@ -250,26 +277,19 @@ const title = computed(() => {
 const phaseMarks = { running: '', completed: '✓', paused: 'Ⅱ', failed: '!', cancelled: '–' }
 
 const sections = computed(() => {
-  const tasks = grouped.value ? props.tasks : []
-  const taskIds = new Set(tasks.map(task => task.task_id))
-  const globalSteps = props.steps.filter(step => step.task_id === undefined || !taskIds.has(step.task_id))
-  // The server projects events in sequence order. Grouping would move global
-  // reports ahead of earlier tool calls and hide reports in completed tasks.
-  const globalActivities = hasReports.value ? props.activities
-    : props.activities.filter(item => item.task_id === undefined || !taskIds.has(item.task_id))
+  const trace = partitionTurnArtifacts(props.tasks, props.steps, displayedActivities.value)
   return [
-    { task: null, steps: globalSteps, activities: globalActivities, measured: [] },
-    ...tasks.map(task => {
-      const steps = props.steps.filter(step => step.task_id === task.task_id)
-      const activities = hasReports.value ? [] : props.activities.filter(item => item.task_id === task.task_id)
-      return { task, steps, activities, measured: steps.filter(step => step.status === 'completed') }
-    }),
+    { task: null, ...trace.global, measured: [] },
+    ...trace.sections.map(section => ({
+      ...section, measured: section.steps.filter(step => step.status === 'completed'),
+    })),
   ]
 })
 
 function taskOpen(task: TurnTask | null) {
   return task === null || (taskOverrides.value[task.task_id] ??
-    (task.status === 'running' || task.status === 'failed' && (phase.value === 'failed' || phase.value === 'cancelled')))
+    (reportedTasks.value.has(task.task_id) || task.status === 'running'
+      || task.status === 'failed' && (phase.value === 'failed' || phase.value === 'cancelled')))
 }
 function taskState(task: TurnTask) {
   if (phase.value === 'cancelled' && ['running', 'awaiting_input', 'failed'].includes(task.status)) return '已中止'
@@ -389,9 +409,9 @@ const classificationLabels: Record<ComparisonClassification, string> = {
                   :aria-live="hasReports && !historical ? 'polite' : 'off'" aria-relevant="additions">
                   <template v-for="item in section.activities" :key="item.action_id">
                     <p v-if="item.kind === 'narration'" class="stream-narrator" :data-state="item.status">{{ activityLabel(item) }}</p>
-                    <div v-else class="stream-activity" :class="{ 'is-hop': Boolean(item.parent_action_id), 'is-open': Boolean(openActivityIds[item.action_id]) }"
+                    <div v-else class="stream-activity" :class="{ 'is-hop': Boolean(item.parent_action_id), 'is-open': openActivityIds.has(item.action_id) }"
                       :data-state="item.status">
-                      <button v-if="hasActivityDetails(item)" type="button" class="stream-activity-row" :aria-expanded="Boolean(openActivityIds[item.action_id])"
+                      <button v-if="hasActivityDetails(item)" type="button" class="stream-activity-row" :aria-expanded="openActivityIds.has(item.action_id)"
                         @click="toggleActivity(item.action_id)">
                         <span class="stream-activity-left">
                           <span v-if="item.roles?.length" class="stream-avatar-stack" aria-hidden="true">
@@ -419,7 +439,8 @@ const classificationLabels: Record<ComparisonClassification, string> = {
                           <span v-if="item.elapsed_ms !== undefined" class="timeline-step-time">{{ seconds(item.elapsed_ms) }}</span>
                         </span>
                       </div>
-                      <div v-if="hasActivityDetails(item)" class="stream-inspector-grid" :data-open="Boolean(openActivityIds[item.action_id])">
+                      <div v-if="hasActivityDetails(item)" class="stream-inspector-grid" :data-open="openActivityIds.has(item.action_id)"
+                        :aria-hidden="!openActivityIds.has(item.action_id)" :inert="!openActivityIds.has(item.action_id) || undefined">
                         <div class="stream-inspector-clip">
                           <div class="stream-inspector-card">
                             <div v-if="item.reasoning" class="stream-inspector-section">
@@ -490,7 +511,7 @@ const classificationLabels: Record<ComparisonClassification, string> = {
               </div>
             </div>
           </div>
-          <p v-if="totalReasoningMs > 0" class="timeline-reasoning-duration">思考用时 {{ seconds(totalReasoningMs) }}</p>
+          <p v-if="totalReasoningMs > 0 && !singleCompleted" class="timeline-reasoning-duration">思考用时 {{ seconds(totalReasoningMs) }}</p>
         </div>
       </div>
     </div>

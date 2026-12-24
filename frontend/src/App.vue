@@ -53,7 +53,7 @@ import {
   isClarificationAnswerReceipt, isConversationReasoningEvent, isConversationRunArtifacts,
   isBusinessToolEvent, isBusinessRefreshEvent, isConversationActivityEvent,
   businessToolToActivity, businessRefreshToActivity, hasBusinessOnlyReceipt, ACTIVITY_GROUP_LIMIT,
-  normalizeRunArtifacts,
+  belongsToTurn, normalizeRunArtifacts, partitionTurnArtifacts,
 } from './features/conversation/conversationArtifacts'
 import type {
   ConversationActivity, ConversationStep, ConversationStepEvent, ConversationComparison,
@@ -195,7 +195,7 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
     }
     runTasks.value = next
     if (task.status === 'completed' || task.status === 'awaiting_input') taskStream(task).text.value = task.answer || ''
-    if (task.status === 'awaiting_input' || task.restart) {
+    if (task.status === 'awaiting_input' || task.restart || task.status === 'completed' && runTasks.value.length === 1) {
       updateTaskAnswerText()
       if (task.restart && runTasks.value.length === 1) answerInitialVisibleChars.value = 0
     }
@@ -508,7 +508,8 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
             continue
           }
           if (!validEventCursor(data.last_event_sequence) || data.last_event_sequence < entry.lastEvent
-              || data.artifacts !== undefined && !isConversationRunArtifacts(data.artifacts)) continue
+              || data.tasks !== undefined && !validTurnTasks(data.tasks)
+              || data.artifacts !== undefined && !isConversationRunArtifacts(data.artifacts, data.tasks?.length)) continue
           const snap = sessionPool.get(entry.sessionKey)
           if (snap?.runId === entry.runId) snap.runStatus = data.status
           if (terminalRunStatuses.includes(data.status)) {
@@ -629,6 +630,8 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
   const runId = ref<number | null>(null)
   const runSteps = ref<ConversationStep[]>([])
   const runActivities = ref<ConversationActivity[]>([])
+  const liveTrace = computed(() => partitionTurnArtifacts(taskReplies.value, runSteps.value, runActivities.value))
+  const traceConnection = ref(0)
   const runComparison = ref<ConversationComparison | null>(null)
   const pendingClarification = ref<ConversationClarificationRequest | null>(null)
   const clarificationTaskTitle = computed(() =>
@@ -651,6 +654,7 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
       ? { ...item, status: status === 'cancelled' ? 'cancelled' : 'failed' } : item)
   }
   function applyRunActivity(activity: ConversationActivity) {
+    if (!belongsToTurn(activity.task_id, runTasks.value.length)) return false
     const existingIndex = runActivities.value.findIndex(item => item.action_id === activity.action_id)
     const previous = runActivities.value[existingIndex]
     if (previous && (previous.kind !== activity.kind || previous.kind === 'narration'
@@ -661,8 +665,11 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
       return true
     }
     const report = activity.kind === 'narration'
-    if (runActivities.value.filter(item => (item.kind === 'narration') === report).length >= ACTIVITY_GROUP_LIMIT) return false
-    runActivities.value = [...runActivities.value, { ...activity }]
+    const group = runActivities.value.filter(item =>
+      item.task_id === activity.task_id && (item.kind === 'narration') === report)
+    const retained = group.length < ACTIVITY_GROUP_LIMIT ? runActivities.value
+      : runActivities.value.filter(item => item !== group[0])
+    runActivities.value = [...retained, next]
     return true
   }
   function clearRestrictedTaskArtifacts(tasks: TurnTask[]) {
@@ -686,6 +693,7 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
     }
   }
   function applyRunStep(payload: ConversationStepEvent) {
+    if (!belongsToTurn(payload.task_id, runTasks.value.length)) return false
     const previous = runSteps.value.find(step => step.step_id === payload.step_id && step.task_id === payload.task_id)
     if (payload.status === 'started') {
       if (previous || runSteps.value.some(step => step.status === 'started')) return false
@@ -1242,7 +1250,9 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
     item => String(item.id) === String(libraryId.value)))
   const isAuthenticated = computed(() => Boolean(authenticatedUsername.value))
   const conversationBusy = computed(() => running.value || runPending.value || recovering.value || cancelling.value)
-  const orderedHistoryTurns = computed(() => [...historyTurns.value].reverse())
+  const orderedHistoryTurns = computed(() => [...historyTurns.value].reverse().map(turn => ({
+    ...turn, trace: partitionTurnArtifacts(turn.tasks, turn.artifacts?.steps, turn.artifacts?.activities),
+  })))
   const serverRunStatuses = ['queued', 'running', 'awaiting_input', 'completed', 'cancelled', 'failed']
   const terminalRunStatuses = ['completed', 'cancelled', 'failed']
   const positiveId = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) > 0
@@ -1895,7 +1905,7 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
             || typeof item.answer_visible !== 'boolean' || typeof item.question !== 'string'
             || typeof item.answer !== 'string' || !Array.isArray(item.citations)
             || item.tasks !== undefined && !validTurnTasks(item.tasks)
-            || item.artifacts !== undefined && !isConversationRunArtifacts(item.artifacts)
+            || item.artifacts !== undefined && !isConversationRunArtifacts(item.artifacts, item.tasks?.length)
             || item.last_event_sequence !== undefined && !validEventCursor(item.last_event_sequence)
             || !validStreamPrefix(item.stream_prefix, item.tasks)
             || (item.pending_clarification != null || item.status === 'awaiting_input' && item.answer_visible === true)
@@ -2003,7 +2013,7 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
       }
       if (!response.ok) return
       const payload = await response.json()
-      if (current() && isConversationRunArtifacts(payload) && !payload.reasoning_deferred) {
+      if (current() && isConversationRunArtifacts(payload, turn.tasks?.length) && !payload.reasoning_deferred) {
         turn.artifacts = normalizeRunArtifacts(payload)
       }
     } catch {
@@ -2254,7 +2264,7 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
       if (!data || data.id !== requestedRunId || !serverRunStatuses.includes(data.status)
           || typeof data.answer !== 'string' || !Array.isArray(data.citations)
           || data.tasks !== undefined && !validTurnTasks(data.tasks)
-          || data.artifacts !== undefined && !isConversationRunArtifacts(data.artifacts)
+          || data.artifacts !== undefined && !isConversationRunArtifacts(data.artifacts, data.tasks?.length)
           || !validStreamPrefix(data.stream_prefix, data.tasks)
           || !validEventCursor(data.last_event_sequence)
           || data.status === 'awaiting_input' && data.content_available !== false
@@ -2367,6 +2377,7 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
       streamRunId = runId.value
     }
     eventSource = new EventSource(`/api/conversation/stream/?run_id=${runId.value}&after=${lastEvent.value}`)
+    traceConnection.value++
     running.value = true
     const stream = eventSource
     const epoch = workspaceEpoch, session = sessionEpoch, owner = authenticatedUserId.value
@@ -2433,7 +2444,7 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
       if (!current() || !acceptStreamEvent(event, false)) return
       let payload: unknown
       try { payload = JSON.parse((event as MessageEvent).data) } catch { failStream(); return }
-      if (!isConversationClarification(payload)) { failStream(); return }
+      if (!isConversationClarification(payload) || !belongsToTurn(payload.task_id, runTasks.value.length)) { failStream(); return }
       acceptStreamEvent(event)
       if (lastClarificationReceipt.value?.request_id === payload.request_id
         && lastClarificationReceipt.value.revision > payload.revision) return
@@ -2448,7 +2459,8 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
       if (!current() || !acceptStreamEvent(event, false)) return
       let receipt: unknown
       try { receipt = JSON.parse((event as MessageEvent).data) } catch { failStream(); return }
-      if (!isClarificationAnswerReceipt(receipt) || receipt.run_id !== requestedRunId) { failStream(); return }
+      if (!isClarificationAnswerReceipt(receipt) || receipt.run_id !== requestedRunId
+          || !belongsToTurn(receipt.task_id, runTasks.value.length)) { failStream(); return }
       acceptStreamEvent(event); lastClarificationReceipt.value = receipt
       pendingClarification.value = null; runStatus.value = 'queued'; running.value = true
     })
@@ -3101,7 +3113,7 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
     requestDeleteConversation, cancelDeleteConversation, confirmDeleteConversation, canPreviewCitation, citationLocator, numberedCitations,
     selectedGroup, selectConversationGroup, sections, activeSection, currentLibrary, isAuthenticated, loginUsername, authenticatedUsername, authenticatedUserId, password, loginFactor, loginMfaChallenge, resetLoginChallenge, checkingSession, loginAfterLogout, signingIn, reduceMotion, loginSurface, loginTransitionSurface, loginTransitionActive, finishLoginTransition, signIn, signOut, csrfHeaders,
     query, results, searchNotice, searchPending, libraries, libraryId, answer, citations, error, running, recovering, cancelling, runPending, runStatus, runStatusLabel, runId,
-    runSteps, runActivities, runComparison, loadDeferredArtifacts, attentionLabel, runFailureLabel, businessSkillContext, makeClosingOverlayInert,
+    runSteps, runActivities, runComparison, liveTrace, traceConnection, loadDeferredArtifacts, attentionLabel, runFailureLabel, businessSkillContext, makeClosingOverlayInert,
     pendingClarification, clarificationTaskTitle, clarificationReply, clarificationAnswered,
     standardAsOf, standardProjectBasis, standardRegion, standardPurpose,
     conversationId, historyConversations, historyTurns, historyCursor, historyLoading, loadHistory, newConversation,
@@ -3412,21 +3424,39 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
           <div v-if="!historyLoading && !historyTurns.length && !currentQuestion" class="conversation-empty"><div class="ws-welcome-halo"><BrandSymbol class="conversation-welcome-icon" data-landing-mark /></div><span class="ws-welcome-greeting"><i aria-hidden="true"></i>{{ timeGreeting }}，{{ authenticatedUsername }}</span><h1>{{ conversationWelcome }}</h1><p>从一份资料开始，连接每一次思考。</p>
             <div class="ws-chat-prompts ws-stagger"><button v-for="prompt in chatPrompts" :key="prompt.label" v-card-tilt="{ maxTilt: 6, shift: 4 }" type="button" :disabled="conversationBusy" @click="useChatPrompt(prompt.text)"><span class="ws-prompt-icon" :data-tone="prompt.tone" aria-hidden="true"><UiIcon :name="prompt.icon" /></span><span class="ws-prompt-title">{{ prompt.label }}</span><span class="ws-prompt-desc">{{ prompt.desc }}</span><span class="ws-prompt-arrow" aria-hidden="true"><UiIcon name="arrow-up-right" /></span></button></div></div>
           <button v-if="historyCursor" type="button" class="quiet" :disabled="conversationBusy || historyLoading" @click="loadEarlierHistory">查看更早记录</button>
-          <article v-for="turn in orderedHistoryTurns" :key="turn.id" :data-message-id="turn.id" class="conversation-turn">
+          <article v-for="turn in orderedHistoryTurns" :key="`${messageContextKey}:${turn.id}`" :data-message-id="turn.id" class="conversation-turn">
             <template v-if="turn.answer_visible === true">
               <p class="conversation-question">{{ turn.question }}</p>
               <p v-if="turn.clarification_reply" class="conversation-question">本轮补充：{{ turn.clarification_reply }}</p>
               <div class="conversation-answer">
-                <ConversationRunArtifacts :key="turn.id" :steps="turn.artifacts?.steps || []"
-                  :activities="turn.artifacts?.activities || []" :citations="(turn.citations || []).filter(citation => canPreviewCitation(citation) || isWebCitation(citation))"
-                  :comparison="turn.artifacts?.comparison || null" :tasks="turn.tasks" :run-status="turn.status"
+                <ConversationRunArtifacts v-if="!turn.trace.sections.length || turn.trace.global.steps.length || turn.trace.global.activities.length || turn.artifacts?.comparison"
+                  :key="turn.id" :steps="turn.trace.global.steps" :activities="turn.trace.global.activities" :planned-count="turn.trace.sections.length"
+                  :citations="turn.trace.sections.length ? [] : (turn.citations || []).filter(citation => canPreviewCitation(citation) || isWebCitation(citation))"
+                  :comparison="turn.artifacts?.comparison || null" :run-status="turn.status"
                   :historical="true" :reasoning-deferred="turn.artifacts?.reasoningDeferred"
                   :has-answer="Boolean(turn.answer.trim())" :reduce-motion="reduceMotion"
                   @load-reasoning="loadDeferredArtifacts(turn.id)" @preview="previewVersion" />
                 <p v-if="runFailureLabel(turn.error_code)" class="muted">{{ runFailureLabel(turn.error_code) }}</p>
-                <template v-if="turn.tasks?.length > 1"><section v-for="task in turn.tasks" :key="`${turn.id}:${task.task_id}`" class="conversation-task-answer" :data-task-id="task.task_id"><template v-if="task.status === 'completed' || task.answer?.trim()"><h3>{{ task.title }}</h3><InlineCitedAnswer :text="task.answer" :citations="numberedCitations(task.citations || [])" :historical="true" :context-key="`${turn.id}:${task.task_id}`" @citation="citation => previewVersion(citation.version_id, citationLocator(citation))" /></template></section></template>
+                <template v-if="turn.trace.sections.length">
+                  <template v-for="{ task, steps, activities } in turn.trace.sections" :key="`${turn.id}:${task.task_id}`">
+                    <section v-if="task.answer?.trim() || task.status !== 'completed' && (steps.length || activities.length)"
+                      class="conversation-task-answer" :data-task-id="task.task_id">
+                      <h3>{{ task.title }}</h3>
+                      <ConversationRunArtifacts :steps="steps" :activities="activities" :comparison="null" :tasks="[task]"
+                        :citations="(task.citations || []).filter(citation => canPreviewCitation(citation) || isWebCitation(citation))"
+                        :run-status="task.status === 'running' ? turn.status : task.status" :historical="true"
+                        :reasoning-deferred="turn.artifacts?.reasoningDeferred" :has-answer="Boolean(task.answer?.trim())"
+                        :reduce-motion="reduceMotion" @load-reasoning="loadDeferredArtifacts(turn.id)" @preview="previewVersion" />
+                      <InlineCitedAnswer v-if="task.answer?.trim()" :text="task.answer" :citations="numberedCitations(task.citations || [])"
+                        :historical="true" :context-key="`${messageContextKey}:${turn.id}:${task.task_id}`"
+                        @citation="citation => previewVersion(citation.version_id, citationLocator(citation))" />
+                      <small v-if="task.status === 'completed' && !task.citations?.length && task.answer !== '无法根据已授权证据确定。'"
+                        class="answer-uncited">{{ hasBusinessOnlyReceipt(activities, steps) ? '未引用文档' : '未引用资料' }}</small>
+                    </section>
+                  </template>
+                </template>
                 <InlineCitedAnswer v-else-if="turn.answer.trim()" :text="turn.answer" :citations="numberedCitations(turn.citations || [])" :historical="true" :context-key="`turn:${turn.id}`" @citation="citation => previewVersion(citation.version_id, citationLocator(citation))" />
-                <small v-if="turn.status === 'completed' && turn.answer && turn.answer !== '无法根据已授权证据确定。' && !turn.citations?.length" class="answer-uncited">{{ hasBusinessOnlyReceipt(turn.artifacts?.activities, turn.artifacts?.steps) ? '未引用文档' : '未引用资料' }}</small>
+                <small v-if="!turn.trace.sections.length && turn.status === 'completed' && turn.answer && turn.answer !== '无法根据已授权证据确定。' && !turn.citations?.length" class="answer-uncited">{{ hasBusinessOnlyReceipt(turn.artifacts?.activities, turn.artifacts?.steps) ? '未引用文档' : '未引用资料' }}</small>
                 <button v-if="turn.answer" type="button" class="quiet answer-copy" :class="{ 'copy-success': copiedAnswerId === `turn-${turn.id}` }" :aria-label="copiedAnswerId === `turn-${turn.id}` ? '已复制' : '复制回答'" :title="copiedAnswerId === `turn-${turn.id}` ? '已复制' : '复制回答'" @click="copyAnswer(turn.answer, `turn-${turn.id}`)"><UiIcon :name="copiedAnswerId === `turn-${turn.id}` ? 'check' : 'copy'" /></button>
               </div>
             </template><p v-else class="muted">此回合内容已不可用。</p>
@@ -3435,13 +3465,32 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
             <p class="conversation-question">{{ currentQuestion }}</p>
             <p v-if="clarificationReply" class="conversation-question">本轮补充：{{ clarificationReply }}</p>
             <div class="conversation-answer">
-              <ConversationRunArtifacts :key="`${messageContextKey}:${runId ?? 'pending'}`" :steps="runSteps"
-                :activities="runActivities" :citations="(runTasks.length === 1 ? runTasks[0].citations || [] : citations).filter(citation => canPreviewCitation(citation, false) || isWebCitation(citation))"
-                :comparison="runComparison" :tasks="runTasks" :run-status="runStatus" :has-answer="timelineHasAnswer"
+              <ConversationRunArtifacts v-if="!liveTrace.sections.length || liveTrace.global.steps.length || liveTrace.global.activities.length || runComparison"
+                :key="`${messageContextKey}:${runId ?? 'pending'}:${traceConnection}`"
+                :steps="liveTrace.global.steps" :activities="liveTrace.global.activities" :planned-count="liveTrace.sections.length"
+                :citations="liveTrace.sections.length ? [] : (runTasks.length === 1 ? runTasks[0].citations || [] : citations).filter(citation => canPreviewCitation(citation, false) || isWebCitation(citation))"
+                :comparison="runComparison" :run-status="runStatus" :has-answer="timelineHasAnswer"
                 :reduce-motion="reduceMotion" @preview="previewVersion" />
-              <template v-if="taskReplies.length > 1"><section v-for="task in taskReplies" :key="`${runId}:${task.task_id}`" class="conversation-task-answer" :data-task-id="task.task_id"><template v-if="task.status !== 'pending' && task.stream.text.value.trim()"><h3>{{ task.title }}</h3><LiveAnswerText :stream="task.stream" :citations="numberedCitations(task.citations || [])" :historical="false" :active="running && task.status === 'running'" :context-key="`${messageContextKey}:${runId}:${task.task_id}${task.status === 'awaiting_input' ? ':partial' : ''}`" :reduce-motion="reduceMotion" @citation="citation => previewVersion(citation.version_id, citationLocator(citation))" /></template></section></template>
+              <template v-if="liveTrace.sections.length">
+                <template v-for="{ task, steps, activities } in liveTrace.sections" :key="`${messageContextKey}:${runId}:${task.task_id}`">
+                  <section v-if="task.stream.text.value.trim() || task.status !== 'completed' && (task.status !== 'pending' || steps.length || activities.length)"
+                    class="conversation-task-answer" :data-task-id="task.task_id">
+                    <h3>{{ task.title }}</h3>
+                    <ConversationRunArtifacts :key="traceConnection" :steps="steps" :activities="activities" :comparison="null" :tasks="[task]"
+                      :citations="(task.citations || []).filter(citation => canPreviewCitation(citation, false) || isWebCitation(citation))"
+                      :run-status="task.status === 'running' ? runStatus : task.status" :has-answer="Boolean(task.stream.text.value.trim())"
+                      :reduce-motion="reduceMotion" @preview="previewVersion" />
+                    <LiveAnswerText v-if="task.stream.text.value.trim()" :stream="task.stream" :citations="numberedCitations(task.citations || [])"
+                      :historical="false" :active="running && task.status === 'running'"
+                      :context-key="`${messageContextKey}:${runId}:${task.task_id}${task.status === 'awaiting_input' ? ':partial' : ''}`"
+                      :reduce-motion="reduceMotion" @citation="citation => previewVersion(citation.version_id, citationLocator(citation))" />
+                    <small v-if="task.status === 'completed' && !task.citations?.length && task.answer !== '无法根据已授权证据确定。'"
+                      class="answer-uncited">{{ hasBusinessOnlyReceipt(activities, steps) ? '未引用文档' : '未引用资料' }}</small>
+                  </section>
+                </template>
+              </template>
               <LiveAnswerText v-else-if="timelineHasAnswer" :stream="answerStream" :citations="numberedCitations(runTasks.length === 1 ? runTasks[0].citations || [] : citations)" :historical="false" :active="running" :context-key="`${messageContextKey}:${runId}${runTasks[0]?.status === 'awaiting_input' ? ':partial' : ''}`" :reduce-motion="reduceMotion" @citation="citation => previewVersion(citation.version_id, citationLocator(citation))" />
-              <small v-if="runStatus === 'completed' && !citations.length && hasAnswer && answer !== '无法根据已授权证据确定。'" class="answer-uncited">{{ hasBusinessOnlyReceipt(runActivities, runSteps) ? '未引用文档' : '未引用资料' }}</small>
+              <small v-if="!liveTrace.sections.length && runStatus === 'completed' && !citations.length && hasAnswer && answer !== '无法根据已授权证据确定。'" class="answer-uncited">{{ hasBusinessOnlyReceipt(runActivities, runSteps) ? '未引用文档' : '未引用资料' }}</small>
               <button v-if="hasAnswer" type="button" class="quiet answer-copy" :class="{ 'copy-success': copiedAnswerId === 'current' }" :aria-label="copiedAnswerId === 'current' ? '已复制' : '复制回答'" :title="copiedAnswerId === 'current' ? '已复制' : '复制回答'" @click="copyAnswer(answer, 'current')"><UiIcon :name="copiedAnswerId === 'current' ? 'check' : 'copy'" /></button>
             </div>
             <ConversationClarification v-if="runId && pendingClarification && runStatus === 'awaiting_input'"

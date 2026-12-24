@@ -29,6 +29,7 @@ from .run_artifacts import REVOKED_CODES, active_stream_prefix, build_run_artifa
 from .turn_tasks import task_snapshot
 from .services import (
     RunConflict,
+    cancel_revoked_stream,
     cancel_run,
     create_run,
     execute_run_stream,
@@ -178,7 +179,13 @@ def stream_answer(request):
 
         def render(event):
             nonlocal cursor
-            current = run_status(request.user, run_id)
+            try:
+                current = run_status(request.user, run_id)
+            except PermissionError:
+                # A file can be withdrawn between two already committed events.
+                # A rejected frame must never leave an abandoned, resumable run.
+                cancel_revoked_stream(request.user, run_id)
+                raise
             payload = (None if event.event_type == 'reasoning' and current.error_code in REVOKED_CODES
                        else business_event_payload(request.user, current, event))
             if event.event_type == 'cancelled' and current.error_code in REVOKED_CODES:
