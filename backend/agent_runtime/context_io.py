@@ -232,7 +232,7 @@ class Memory(_Bound):
                 raise PermissionError("History unavailable")
             run.history = history
         run.check()
-        return run.history
+        return run.context_history() or "[]"
 
     async def history(self) -> str:
         result: str = await self._run.app._runner(self._history)()

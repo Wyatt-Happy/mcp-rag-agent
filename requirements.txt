@@ -38,6 +38,7 @@ wcwidth==0.9.1
 pyotp==2.10.0
 cryptography==50.0.1
 lxml==6.0.2
+dnspython==2.9.2
 olefile==0.47
 xlrd==2.0.2
 python-docx==1.2.0

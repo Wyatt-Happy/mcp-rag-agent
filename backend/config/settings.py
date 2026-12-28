@@ -283,6 +283,9 @@ if MCP_RAG_KNOWLEDGE_GRAPH_ENABLED:
 # Optional self-hosted SearXNG on a loopback or private address.
 MCP_RAG_WEB_SEARCH_URL = os.environ.get('MCP_RAG_WEB_SEARCH_URL', '').strip()
 MCP_RAG_WEB_SEARCH_ENGINES = os.environ.get('MCP_RAG_WEB_SEARCH_ENGINES', '').strip()
+MCP_RAG_WEB_READ_PAGES = os.environ.get('MCP_RAG_WEB_READ_PAGES', '0').strip().lower() in {'1', 'true', 'yes'}
+MCP_RAG_WEB_DNS_SERVER = os.environ.get('MCP_RAG_WEB_DNS_SERVER', '').strip()
+MCP_RAG_WEB_DNS_SOURCE = os.environ.get('MCP_RAG_WEB_DNS_SOURCE', '').strip()
 # Authenticated physical deletion machine (scope documents.delete_core).
 MCP_RAG_DELETION_SERVICE_ACCOUNT_ID = positive_setting('MCP_RAG_DELETION_SERVICE_ACCOUNT_ID', 1) if os.environ.get('MCP_RAG_DELETION_SERVICE_ACCOUNT_ID') else None
 MCP_RAG_DELETION_SERVICE_CREDENTIAL_REVISION = positive_setting('MCP_RAG_DELETION_SERVICE_CREDENTIAL_REVISION', 1) if os.environ.get('MCP_RAG_DELETION_SERVICE_CREDENTIAL_REVISION') else None

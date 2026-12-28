@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 
-
 _OPEN = {
     '[[草稿]]': '[[答复]]',
     '<think>': '</think>',
@@ -95,8 +94,11 @@ class AnswerVisibility:
 
     def __init__(self) -> None:
         self._pending = ''
+        self._before_close = ''
         self._closing: list[str] = []
         self.unmatched = False
+        self.saw_marker = False
+        self._delimited = False
         self._markdown = _Markdown()
         self._example: list[str] | None = None
 
@@ -109,7 +111,8 @@ class AnswerVisibility:
             return ''
         text = self._pending + part
         self._pending = ''
-        output: list[str] = []
+        output: list[str] = [self._before_close] if self._before_close else []
+        self._before_close = ''
         start = pos = 0
         while pos < len(text):
             char = text[pos]
@@ -137,12 +140,23 @@ class AnswerVisibility:
                         continue
                     if not self._closing:
                         output.append(text[start:pos])
+                    self.saw_marker = True
                     if marker in _OPEN:
                         self._closing.append(_OPEN[marker])
                     elif self._closing and marker == self._closing[-1]:
                         self._closing.pop()
+                        if not self._closing:
+                            self._delimited = True
                     elif marker.startswith('</'):
                         self.unmatched = True
+                        # A provider can omit the opening tag of its preamble.
+                        # Discard ambiguous prose still held in this frame. Never
+                        # pop a different block or undo an explicit public boundary.
+                        if not self._closing and not self._delimited:
+                            output.clear()
+                            self._delimited = True
+                    elif marker == '[[答复]]' and not self._closing:
+                        self._delimited = True
                     pos += len(marker)
                     start = pos
                     continue
@@ -151,16 +165,28 @@ class AnswerVisibility:
             self._example.append(text[start:pos])
         elif not self._closing:
             output.append(text[start:pos])
+        if ((self._pending == '<' or self._pending.startswith('</')) and not self._delimited
+                and not self._closing and self._example is None):
+            # The first orphan closer may span several events. Keep its
+            # unresolved same-frame prefix away from the citation parser.
+            self._before_close = ''.join(output)
+            return ''
         return ''.join(output)
 
     def finish(self) -> str:
         """At a clean EOF a lone bracket or comparison sign can be literal."""
         pending, self._pending = self._pending, ''
+        before, self._before_close = self._before_close, ''
         if self._example is not None:
             self._markdown.advance('\n')
             example, self._example = self._example, None
             return ''.join(example) if self._markdown.code is None else ''
-        return '' if self._closing else pending
+        # A partial control word is not a literal trailing bracket. Never turn
+        # an unfinished marker into either a citation or a successful answer.
+        if len(pending) >= 4 and self._markdown.code is None:
+            self.saw_marker = True
+            return before
+        return '' if self._closing else before + pending
 
 
 def strip_private_blocks(text: str) -> str:

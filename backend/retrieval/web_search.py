@@ -43,7 +43,9 @@ def search_web(query, *, limit=5):
         raise WebSearchError('web_search_unconfigured')
     try:
         client = WebSearchAgent(_service_url(), max_results=limit, timeout=TIMEOUT_SECONDS,
-                                engines=settings.MCP_RAG_WEB_SEARCH_ENGINES)
+                                engines=settings.MCP_RAG_WEB_SEARCH_ENGINES, read_pages=settings.MCP_RAG_WEB_READ_PAGES,
+                                dns_server=settings.MCP_RAG_WEB_DNS_SERVER if settings.MCP_RAG_WEB_READ_PAGES else '',
+                                dns_source=settings.MCP_RAG_WEB_DNS_SOURCE if settings.MCP_RAG_WEB_READ_PAGES else '')
         return client.search(query)
     except ValueError:
         raise WebSearchError('web_search_failed') from None

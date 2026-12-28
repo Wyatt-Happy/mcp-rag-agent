@@ -2,14 +2,17 @@
 import json
 from typing import Callable, TypedDict
 
+from django.conf import settings
+from django.utils import timezone
 from langgraph.graph import END, START, StateGraph
 from langsmith import tracing_context
 
-from agent_runtime.gateway import GatewayError, _json_object
-from agent_runtime.web_sources import SEARCH_REVIEW, needs_fallback_search, public_alternative, rank_web_results
+from agent_runtime.web_pages import read_batch, read_page
+from agent_runtime.web_research import Decision, Lookup, research
+from agent_runtime.web_sources import (SEARCH_REVIEW, needs_fallback_search, public_alternative, rank_web_results,
+                                search_approved)
 
 from retrieval.web_search import WebSearchError, search_web, web_search_enabled
-
 
 class _PublicSearchState(TypedDict, total=False):
     public_query: str
@@ -54,6 +57,53 @@ def run_web_search(public_query: str, *, running: Callable[[], bool], search=Non
     return {key: result[key] for key in ('status', 'data') if key in result}
 
 
+def read_public_sources(question, query, first, *, running, decide, allow_supplement, full_question,
+                        alternative='', parts=(), search=None, enabled=None):
+    """Bridge the shared read/verify loop to Django's cancellable control stream."""
+    if first['status'] not in {'ok', 'not_found'}:
+        return first
+
+    def allowed():
+        # A host-supplied check may narrow, but cannot replace, the installation policy.
+        return (settings.MCP_RAG_WEB_READ_PAGES and web_search_enabled()
+                and (enabled is None or enabled is web_search_enabled or enabled()))
+
+    def guard():
+        if not running() or not allowed():
+            raise PermissionError('web_search_revoked')
+
+    flow = research(question, query, first.get('data', []), allow_supplement=allow_supplement,
+                    alternative=alternative or '', full_question=full_question, today=timezone.localdate(), parts=parts)
+    value = None
+    try:
+        while True:
+            guard()
+            try:
+                action = flow.send(value)
+            except StopIteration as done:
+                guard()
+                result = done.value
+                if result['status'] == 'ok':
+                    return {'status': 'ok', 'data': result['web']}
+                if result['status'] in ('insufficient_body', 'page_unavailable'):
+                    return {'status': result['status']}
+                return {'status': 'not_found' if result['status'] == 'no_record' else 'unavailable'}
+            if isinstance(action, Decision):
+                prompt = action.instruction + '\n' + json.dumps(
+                    {'question': question, **action.data}, ensure_ascii=False)
+                value = yield from decide(prompt, action.schema)
+            elif isinstance(action, Lookup):
+                extra = run_web_search(action.query, running=running, search=search, enabled=allowed)
+                if extra['status'] == 'cancelled':
+                    return extra
+                value = extra.get('data', []) if extra['status'] in {'ok', 'not_found'} else None
+            else:
+                value = read_batch(action.urls, fetch=read_page, guard=guard, index_links=action.index_links,
+                                   server=settings.MCP_RAG_WEB_DNS_SERVER, source=settings.MCP_RAG_WEB_DNS_SOURCE)
+    except PermissionError:
+        return {'status': 'cancelled'}
+
+
 def review_public_followup(question, query, candidate, first):
     """Only authorized current-turn words and no provider text enter the control prompt."""
     if first.get('status') not in {'ok', 'not_found'}:
@@ -73,11 +123,7 @@ def complete_public_followup(question, query, candidate, first, decision, *, run
         return {'status': 'unavailable'}
     if not isinstance(decision, str) or not review_public_followup(question, query, candidate, first):
         return first
-    try:
-        review = _json_object(decision)
-    except (ValueError, GatewayError, RecursionError):
-        return first
-    if set(review) != {'approved'} or review['approved'] is not True:
+    if not search_approved(decision):
         return first
     second = run_web_search(candidate, running=running)
     if second['status'] == 'cancelled' or not running():

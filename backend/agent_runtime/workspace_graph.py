@@ -25,6 +25,7 @@ ASSESS_TOKENS = 192
 _MAX_RECEIPT_BYTES = 16_384
 _DOCUMENT_INTENTS = {'retrieve', 'reuse', 'mixed'}
 _STATUSES = {'ok', 'not_found', 'denied', 'unavailable', 'invalid', 'error'}
+_WEB_BODY_FAILURES = {'insufficient_body', 'page_unavailable'}
 
 _PLAN = (
     '根据任务原话、授权上下文和实际回执选择下一步。只输出对象 '
@@ -265,6 +266,8 @@ def _receipt(action: _Json, value: object) -> _Json:
         status = 'unavailable'
     receipt: _Json = {'kind': action['kind'], 'action': action,
                'status': status if status in _STATUSES else 'unavailable'}
+    if action['kind'] == 'web' and status in _WEB_BODY_FAILURES:
+        receipt['status'] = status
     if receipt['status'] == 'ok':
         key = 'evidence' if action['kind'] == 'document' else 'data'
         payload = value.get(key) if isinstance(value, dict) else None
@@ -363,6 +366,7 @@ def _after_dispatch(state: _TaskState) -> Literal['query', 'dispatch', 'answer']
 def _answer(state: _TaskState) -> _TaskState:
     if any(item['kind'] == 'business' and item['status'] != 'ok'
            or item['kind'] in {'document', 'web'} and item['status'] in {'denied', 'unavailable'}
+           or item['kind'] == 'web' and item['status'] in _WEB_BODY_FAILURES
            for item in state['receipts']):
         # Keep tool unavailability in the final generation context as an actual query outcome.
         return {'clarification': None}

@@ -1,5 +1,6 @@
 """One execution per call. The host supplies trusted capabilities and current identity."""
 import asyncio
+import json
 import logging
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
@@ -107,6 +108,7 @@ class AIApplication:
         self._knowledge_description = knowledge_description
         self._running, self._audit, self._runner = running, audit, runner
         self._agents: dict[str, tuple[str, Agent]] = {}
+        self._automatic_search: Agent | None = None
         self._tools: dict[str, tuple[BusinessTool, Scope]] = {}
         self._links: dict[tuple[str, str], ToolLink] = {}
         self._resources = dict(resources or {})
@@ -181,6 +183,7 @@ class _Execution:
         self.delegated: set[str] = set()
         self.queries: list[tuple[str, dict[str, Any]]] = []
         self.history: str | None = None
+        self.context_turn: int | tuple[int, ...] | None = None
         self.report_requested: bool | None = None
         self.planning = False
         self.subject: Subject | None = None
@@ -192,6 +195,31 @@ class _Execution:
         self.catalog = BusinessCatalog((t for t, _ in app._tools.values()),
                                        authorize=self._allow_tool, running=self._active,
                                        links=app._links.values(), timeout=app._tool_timeout)
+
+    def context_history(self) -> str | None:
+        """Project the model-selected turn without replacing the full authorization snapshot."""
+        if self.context_turn is None:
+            return self.history
+        if not self.context_turn:
+            return None
+        if self.app._user_turns is None or not self.history:
+            raise PermissionError("No managed history")
+        selected = self.context_turn if isinstance(self.context_turn, tuple) else (self.context_turn,)
+        history = json.loads(self.history)
+        if any(not 1 <= i <= len(history) for i in selected):
+            raise PermissionError("Conversation context unavailable")
+        return json.dumps([history[-i] for i in selected], ensure_ascii=False)
+
+    def context_questions(self) -> tuple[str, ...]:
+        if isinstance(self.context_turn, tuple):
+            # Multi-turn discussion selects prose, not arguments for tools.
+            return ()
+        questions = self.app._user_turns or ()
+        if self.context_turn is None:
+            # Never bind a tool parameter from a turn omitted by Prior.read.
+            visible = len(json.loads(self.history)) if questions and self.history else 0
+            return questions[-visible:] if visible else ()
+        return (questions[-self.context_turn],) if self.context_turn else ()
 
     def _active(self) -> bool:
         return not self.closed and not self.cancelled() and self.app._running() is True

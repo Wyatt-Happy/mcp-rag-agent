@@ -75,9 +75,9 @@ class ModelStream:
             self.authorize()
         self._attempts += 1
 
-    def _read(self, timeout: float) -> object:
+    def _read(self, timeout: float, *, start: Callable[[], Iterable[object]] | None = None) -> object:
         if self._parts is None:
-            self._parts = iter(self.start())
+            self._parts = iter((self.start if start is None else start)())
             if self.started is not None:
                 self.started()
         if hasattr(self._parts, 'poll'):
@@ -137,6 +137,7 @@ class ModelStream:
         publish: Callable[[str], object], reasoning: Reasoning, emit_reasoning: Callable[[object], object],
         event_type: type[ModelEvent], response_limit: int | None, private: bool, calculation: bool,
         suppress_reasoning: bool, eof: bool, batch_seconds: float, batch_parts: int, batch_chars: int,
+        repair_private: Callable[[], Iterable[object]] | None = None,
     ) -> Generator[object, None, str]:
         """Yield authorized batches. Return private output or the last batch for host-side finalization."""
         buffer: list[str] = []
@@ -146,6 +147,22 @@ class ModelStream:
         heartbeat = check_after = self.clock() + 1
         attempt_start = len(delivered)
         visibility = None if private or calculation else AnswerVisibility()
+        has_prose = bool(delivered)
+        start = self.start
+        leading: list[str] = []
+
+        def render(text: str) -> str:
+            nonlocal has_prose
+            if not text or private:
+                return text
+            if visibility is not None and not has_prose:
+                if not text.strip():
+                    leading.append(text)
+                    return ''
+                text = ''.join(leading) + text
+                leading.clear()
+                has_prose = True
+            return feed(text)
 
         def send_reasoning(payloads: Iterable[object]) -> Iterator[object]:
             nonlocal heartbeat
@@ -172,8 +189,24 @@ class ModelStream:
                     yield from self._reserve()
                     attempt_start = len(delivered)
                 try:
-                    part = self._read(timeout)
+                    part = self._read(timeout, start=start)
                 except StopIteration:
+                    if visibility is not None and (tail := render(visibility.finish())):
+                        buffer.append(tail)
+                    if (visibility is not None and visibility.saw_marker and not has_prose
+                            and not delivered and repair_private is not None):
+                        # Only a normally completed attempt with no public prose
+                        # may be regenerated. Reuse host grants and checked inputs,
+                        # never replay tools or feed a hidden draft into the retry.
+                        self.authorize()
+                        self.close()
+                        start, repair_private = repair_private, None
+                        buffer.clear()
+                        leading.clear()
+                        size = chars = 0
+                        visibility = AnswerVisibility()
+                        reset()
+                        continue
                     break
                 except RuntimeError as error:
                     if getattr(error, 'retryable', False) is not True:
@@ -190,10 +223,16 @@ class ModelStream:
                     ):
                         raise
                     buffer.clear()
+                    leading.clear()
                     size = chars = 0
                     reset()
                     if visibility is not None:
                         visibility = AnswerVisibility()
+                        has_prose = bool(delivered)
+                        if has_prose:
+                            # The host builds continuations from the published
+                            # prefix. Do not start the repair from scratch.
+                            start = self.start
                     yield from self._retry()
                     continue
                 now = self.clock()
@@ -227,9 +266,7 @@ class ModelStream:
                         raise RuntimeError('invalid_model_response')
                     # Charge the raw response, then filter before citations or
                     # any host state can observe a private draft.
-                    text = part if visibility is None else visibility.feed(part)
-                    if text and not private:
-                        text = feed(text)
+                    text = render(part if visibility is None else visibility.feed(part))
                     if text:
                         if not buffer:
                             flush_after = self.clock() + batch_seconds
@@ -254,8 +291,6 @@ class ModelStream:
             self.authorize()
             yield from send_reasoning(reasoning.finish())
             self.authorize()
-            if visibility is not None and (tail := visibility.finish()):
-                buffer.append(feed(tail))
             return ''.join(buffer)
         finally:
             self.close()

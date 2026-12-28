@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -12,6 +13,38 @@ from .evidence import Evidence
 History = tuple[tuple[str, str], ...]
 Guard = Callable[[], None]
 HISTORY_INPUT_CHARS = 32_768
+_POINT = re.compile(
+    r"(?m)^[ \t]*(?:#{1,6}[ \t]+|[-*+•][ \t]+|(?:\*\*)?"
+    r"(?:[（(]?(?:[0-9]{1,4}|[一二三四五六七八九十百]+)[)）、．]|[0-9]{1,4}\.(?!\d)|第[一二三四五六七八九十百0-9]+[点项条步]))"
+)
+
+
+def answer_excerpt(answer: str, room: int) -> str:
+    """Preserve a long answer's outline as literal excerpts, never reconstructed facts."""
+    if len(answer) <= room:
+        return answer
+    marker = "…（中间内容已省略）…"
+    if room <= len(marker):
+        return marker if room == len(marker) else ""
+    available = room - len(marker)
+    # Preserve the introduction and conclusion. Spend part of the intervening
+    # space on the beginning of each list item, in order, when that is possible.
+    left = available // 4
+    right = len(answer) - left
+    points: list[int] = []
+    for match in _POINT.finditer(answer, left, right):
+        points.append(match.start())
+        if len(points) * 12 > available // 2:
+            points = []
+            break
+    if points:
+        prefix = "\n…（各项原文节选）\n"
+        width = (available - 2 * left - len(prefix)) // len(points) - 2
+        if width >= 10:
+            excerpts = [answer[start:min(start + width, stop)].rstrip()
+                        for start, stop in zip(points, [*points[1:], right], strict=True)]
+            return answer[:left] + prefix + "…\n".join(excerpts) + marker + answer[right:]
+    return answer[:available // 2] + marker + answer[len(answer) - (available + 1) // 2:]
 
 
 def render(turns: History) -> str:
@@ -27,7 +60,7 @@ def render(turns: History) -> str:
     for question, answer in reversed(turns):
         width = remaining // 2
         while width > 0:
-            row = json.dumps({"user": excerpt(question, width), "answer": excerpt(answer, width)},
+            row = json.dumps({"user": excerpt(question, width), "answer": answer_excerpt(answer, 2 * width)},
                              ensure_ascii=False)
             if len(row) <= remaining:
                 rows.append(row)

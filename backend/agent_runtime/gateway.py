@@ -154,18 +154,19 @@ def _frames(response: HTTPResponse, stream: bool) -> Iterator[dict[str, Any]]:
 
 
 def _visible(parts: Iterator[str]) -> Iterator[str]:
-    """Use the same draft boundaries as the host, rejecting malformed provider frames."""
+    """Recover prose only after normal transport completion. Never expose a pending draft."""
     visibility = AnswerVisibility()
+    has_prose = False
     for part in parts:
         value = visibility.feed(part)
-        if visibility.unmatched:
-            raise GatewayError("invalid_response")
         if value:
+            has_prose |= bool(value.strip())
             yield value
-    if visibility.incomplete:
-        raise GatewayError("incomplete")
     if tail := visibility.finish():
+        has_prose |= bool(tail.strip())
         yield tail
+    if visibility.saw_marker and not has_prose:
+        raise GatewayError("private_output")
 
 
 def _json_reply(text: str) -> str:

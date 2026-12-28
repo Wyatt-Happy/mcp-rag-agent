@@ -5,6 +5,8 @@ from itertools import pairwise
 from types import SimpleNamespace
 
 from agent_runtime import workspace_answer as answers
+from agent_runtime.answer_review import body_focus, calendar_interval, publication_gap
+from agent_runtime.web_research import calendar_dates
 from agent_runtime.workspace_answer import (
     INTENT_DIRECT,
     INTENT_MAX_TOKENS,
@@ -19,6 +21,7 @@ from agent_runtime.workspace_answer import (
     parse_intent,
     retain_verified_measurements,
 )
+from django.utils import timezone
 from retrieval.workbook_evidence import record_view, rule_view
 
 from .answer_calculation import CalculationStream, render_calculation_answer
@@ -114,7 +117,7 @@ def bound_pdf_page_ranges(chunk, citation):
     return ranges
 
 
-def _numbered_evidence(chunks, web=(), *, record=None, citations=()):
+def _numbered_evidence(chunks, web=(), *, record=None, citations=(), question=''):
     evidence = []
     by_reference = {citation['chunk_id']: citation for citation in citations}
     for chunk in chunks:
@@ -136,8 +139,18 @@ def _numbered_evidence(chunks, web=(), *, record=None, citations=()):
                                if getattr(chunk, 'locator', {}).get('formula_sources')
                                or getattr(chunk, 'locator', {}).get('extraction') == 'mineru_docx_raster_ocr' else '原文文本')}, ensure_ascii=False))
     # Public web pages follow the files and keep the same numbering.
-    evidence += [json.dumps({'text': page['snippet'], 'context': f"网络来源：{page['title']} {page['url']}"},
-                            ensure_ascii=False) for page in web]
+    calendar = calendar_dates(question, timezone.localdate()) if web else {}
+    for page in web:
+        body = page.get('source_kind') == 'body'
+        row = {'text': page['snippet'], 'context': f"网络来源：{page['title']} {page['url']}",
+               'representation': '正文摘录' if body else '网页摘录'}
+        if body and (focus := body_focus(question, page['snippet'])):
+            row['原文定位'] = focus
+        if body and (kind := publication_gap(question, page)):
+            row['来源限制'] = f'仅供参考，不能归为指定{kind}的原文。'
+        if body and (elapsed := calendar_interval(question, [page['snippet']], calendar)):
+            row['按本段时刻复算'] = elapsed
+        evidence.append(json.dumps(row, ensure_ascii=False))
     return '\n'.join(f'[{index}] {item}' for index, item in enumerate(evidence, 1))
 
 
@@ -167,7 +180,7 @@ def calculation_sources(chunks, record):
 
 
 def cited_prompt(question, chunks, memory=(), web=(), *, record=None, citations=(), allow_uncited=False):
-    evidence = _numbered_evidence(chunks, web, record=record, citations=citations)
+    evidence = _numbered_evidence(chunks, web, record=record, citations=citations, question=question)
     return answers.cited_prompt(question, evidence, memory, web=bool(web), record=bool(record),
                                 allow_uncited=allow_uncited, assistant=_ASSISTANT)
 

@@ -31,7 +31,7 @@
 
 **MCP RAG Agent** brings document search, streamed answers and an interactive knowledge graph into one workspace. Start with a browser demo or run the full stack on one machine. You create the administrator, choose the models and control which files each user can search.
 
-**[v0.5.2 · Multi-step answers with progress and source checks](https://github.com/Wyatt-Happy/mcp-rag-agent/releases/tag/v0.5.2)** · [What’s new](#whats-new) · [128 GB deployment](docs/DEPLOY_128GB_EN.md)
+**[New on main · Read public pages and PDFs and check a previous answer](#whats-new)** · [Stable release v0.5.2](https://github.com/Wyatt-Happy/mcp-rag-agent/releases/tag/v0.5.2) · [128 GB deployment](docs/DEPLOY_128GB_EN.md)
 
 <a id="preview"></a>
 
@@ -125,6 +125,22 @@ The green **当前启用** (active) badge in the saved embedding models list ide
 > Each installation starts empty. Supply your own models, credentials and documents. The public model allowlist starts empty. [MinerU](docs/DEPLOY_128GB_EN.md#pdf) and [web search](docs/DEPLOY_128GB_EN.md#web-search) have no preset endpoints. Parsing requires your service, token file and an explicit library scope. Search requires your SearXNG instance and administrator approval. The frontend demo calls neither service.
 
 <a id="whats-new"></a>
+
+## On main · Read public pages and PDFs and check a previous answer
+
+> Check the botanical garden’s website and its open day PDF. What’s the latest I can get in on Saturday?
+
+**Go from the search result to the original notice.** With [page reading enabled](docs/DEPLOY_128GB_EN.md#read-pages), the workspace can read relevant pages and public PDFs in parallel. If the website lists only closing time, it can look for admission rules and check which dates the notice covers. The answer distinguishes an unreachable page from a notice that says nothing about last admission.
+
+> Isn’t the second time you listed when the garden closes? Which sentence gives the last entry time?
+
+**Question a specific part of an answer.** The workspace can match “the second time” to the previous reply, revisit the original question and check the evidence you can still access. If the sources establish only when the garden closes, the last entry time remains unconfirmed.
+
+**Streaming handles incomplete answers more gracefully.** The workspace recognizes draft markers split across chunks. If a model finishes normally with only a marked draft, the workspace can recheck permissions and ask once more for a visible answer using the evidence it already has. This avoids running the tools again.
+
+These changes are on `main`, alongside [multi-step answers from v0.5.2](#multi-step). Search and page reading both start off. To try the example, configure your own SearXNG instance in the full workspace, enable search as an administrator and opt into page reading separately on the server. The browser demo never visits these sites.
+
+<a id="multi-step"></a>
 
 ## v0.5.2 · Multi-step answers with progress and source checks
 

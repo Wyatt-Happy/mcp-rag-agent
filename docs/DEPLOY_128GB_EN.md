@@ -265,9 +265,29 @@ The [MinerU Tasks client](../backend/ingestion/mineru_local_client.py) expects a
 2. Set `MCP_RAG_WEB_SEARCH_URL` on `web` and `worker` in an override outside Git. Set `MCP_RAG_WEB_SEARCH_ENGINES` only to restrict engines. Load the override as described above and run the status command from step 3. Expect `Web search disabled`. If it reports `not configured`, check the URL and the container environment.
 3. Open **Administration → Models → Web search**, enter a reason and enable it. Search terms go to your SearXNG instance and may reach the engines it uses. Leave this off for sensitive queries. To disable, turn off the administrator switch before removing the settings and reloading the services.
 
-A search task can trigger one additional public query. If the first pass leaves another public topic uncovered, the workspace can select a phrase from the user's exact words. Your configured model receives the full current question, the first search terms and the candidate phrase for review. Only explicit approval while search remains enabled allows the follow-up phrase to reach SearXNG. The workspace uses returned titles, snippets and URLs without opening the result pages. Check the original page to verify its publisher or current status.
+**With search alone**, the workspace uses titles, snippets and URLs without opening the pages. If a public topic is missing, it can select a candidate phrase from the user's own words. Your configured model receives the full question, the original search terms and the candidate for review. Only an approved follow-up goes to SearXNG while search is still enabled.
 
-Plain text Q&A needs neither integration. The repository does not grant access to a parser or search service.
+<a id="read-pages"></a>
+
+#### Optional page reading (main)
+
+**Off by default.** This lets the application server contact public sites directly. Stop at the previous step if you only want snippets. To check original sources, first approve outbound DNS and public HTTPS access. Merge these keys into your private Compose override outside Git, keeping the search URL and your other environment settings.
+
+```yaml
+services:
+  web:
+    environment:
+      MCP_RAG_WEB_READ_PAGES: "1"
+  worker:
+    environment:
+      MCP_RAG_WEB_READ_PAGES: "1"
+```
+
+1. Check that `COMPOSE_FILE` includes the override, then run `docker compose config -q` and `docker compose up -d web worker`. The administrator must still enable search. Both services use system DNS by default. Set `MCP_RAG_WEB_DNS_SERVER` only to use a specific resolver for A records. With that resolver you can also bind a local source address using `MCP_RAG_WEB_DNS_SOURCE`. Both settings start empty.
+2. Ask about a public notice using a non-sensitive question. Open a citation and compare the date and wording. The workspace reads up to two pages in parallel per batch and can review additional search terms if evidence is missing. If you only see snippets, check access to the site and whether the page covers your question. Responses are limited to 4 MiB each. A separate pypdf process extracts text from public PDFs up to 200 pages and 500,000 characters, without OCR. [MinerU for uploads](#pdf) has its own configuration.
+3. To return to snippets, change both values to `"0"` and reload the same services. To stop all search activity, turn off the administrator switch first.
+
+**What leaves the server.** SearXNG receives search terms. The resolver sees hostnames. Sites see the server's outbound IP and the requested path, including the query string. The reader connects over HTTPS to validated public addresses, restricts redirects and linked pages to the same host and sends no sign-in cookies. Your configured model can receive the question, candidate terms and page extracts. Choose models and search engines that can handle that data. Plain text Q&A requires neither MinerU nor web search.
 
 ## 9. Troubleshooting and upgrades
 

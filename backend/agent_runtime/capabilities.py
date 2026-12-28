@@ -13,7 +13,7 @@ from .gateway import _address
 _BUILTINS = frozenset({"rag", "knowledge_graph", "web_search", "business"})
 OPTIONAL_MODULES = {
     "knowledge_graph": ("relations", "graph_extract"),
-    "web_search": ("web", "public_search", "web_sources"),
+    "web_search": ("web", "web_sources", "web_research", "web_pages", "web_document"),
     "milvus": ("milvus",),
     "mcp": ("mcp", "stdio"),
     "rag_files": ("rag",),
@@ -100,7 +100,7 @@ def web_settings(document: dict[str, Any], enabled: bool,
     variable = config.get("endpoint_env")
     limit = config.get("max_results", 5)
     if (not config.keys() <= {"enabled", "provider", "endpoint_env", "max_results", "allow_internal_data",
-                              "preferred_sites"}
+                              "preferred_sites", "read_pages", "engines", "dns_server_env", "dns_source_env"}
             or config.get("provider") != "searxng" or config.get("allow_internal_data", False) is not False
             or type(variable) is not str or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", variable)
             or type(limit) is not int or not 1 <= limit <= 20):
@@ -110,9 +110,23 @@ def web_settings(document: dict[str, Any], enabled: bool,
         raise ValueError("Missing SearXNG endpoint")
     validate_web_endpoint(endpoint)
     settings: dict[str, Any] = {"endpoint": endpoint, "max_results": limit}
+    for key in ("read_pages", "engines"):
+        if key in config:
+            settings[key] = config[key]
+    for option in ("dns_server", "dns_source"):
+        if option + "_env" in config:
+            key = config[option + "_env"]
+            if type(key) is not str or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", key):
+                raise ValueError("Invalid DNS environment variable")
+            settings[option] = (os.environ if env is None else env).get(key, "")
+            if not settings[option]:
+                raise ValueError("Missing page DNS setting")
     if "preferred_sites" in config:
         from .web_sources import preferred_domains
         settings["preferred_sites"] = preferred_domains(config["preferred_sites"])
+    if set(config) & {"read_pages", "engines", "dns_server_env", "dns_source_env"}:
+        from .web import WebSearchAgent
+        WebSearchAgent(**settings)
     return settings
 
 

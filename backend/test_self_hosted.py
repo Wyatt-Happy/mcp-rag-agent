@@ -66,6 +66,37 @@ class SelfHostingTests(SimpleTestCase):
                 search_web('public example')
             client.assert_not_called()
 
+    @override_settings(MCP_RAG_WEB_READ_PAGES=True)
+    def test_admin_can_stop_search_even_with_a_configured_endpoint(self):
+        from retrieval.web_search import WebSearchError, search_web
+        with (patch('retrieval.models.WebSearchPolicy.objects.filter') as records,
+              patch('retrieval.web_search.web_search_configured', return_value=True),
+              patch('retrieval.web_search.WebSearchAgent') as client):
+            records.return_value.first.return_value.enabled = False
+            with self.assertRaises(WebSearchError):
+                search_web('public example')
+            client.assert_not_called()
+
+    def test_page_reading_requires_both_grants_even_with_a_cached_result(self):
+        from agents import web_search_agent as bridge
+        first = {'status': 'ok', 'data': [{'url': 'https://example.org/garden'}]}
+        for reader, admin in ((False, True), (True, False)):
+            with (self.subTest(reader=reader, admin=admin),
+                  override_settings(MCP_RAG_WEB_READ_PAGES=reader),
+                  patch.object(bridge, 'web_search_enabled', return_value=admin),
+                  patch.object(bridge, 'read_batch') as fetch,
+                  patch.object(bridge, 'run_web_search') as search,
+                  patch.object(bridge, 'research') as research):
+                stream = bridge.read_public_sources(
+                    'Garden hours', 'Garden', first, running=lambda: True, decide=None,
+                    allow_supplement=True, full_question='Garden hours', enabled=lambda: True)
+                with self.assertRaises(StopIteration) as stopped:
+                    next(stream)
+                self.assertEqual(stopped.exception.value, {'status': 'cancelled'})
+                research.return_value.send.assert_not_called()
+                fetch.assert_not_called()
+                search.assert_not_called()
+
     def test_no_preconfigured_embedding_service(self):
         with patch.object(profiles, 'EMBEDDING_GEMMA_REGISTERED_CONTRACTS', (), create=True):
             self.assertEqual(profiles.registered_embedding_models(), [])

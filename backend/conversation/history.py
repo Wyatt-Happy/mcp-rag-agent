@@ -5,6 +5,7 @@ import json
 import re
 from datetime import datetime, timezone
 
+from agent_runtime.turn import answer_excerpt
 from django.conf import settings
 from django.db.models import F, OuterRef, Q, Subquery
 from django.db.models.functions import Coalesce
@@ -480,6 +481,38 @@ def continuation_target(user, run):
     return None
 
 
+class _HistoryTurn(dict):
+    """Only the visible question, answer and user supplements serialize into a prompt."""
+    def __init__(self, content, run_id, snapshot, *, requires_live_check=False):
+        super().__init__(content)
+        self.history_identity = (run_id, snapshot.sha256)
+        self.requires_live_check = requires_live_check
+        # A replay also guards inherited sources and parent context. Neither
+        # counts as a document returned by this particular turn.
+        matches = {f"evidence:{row['chunk_id']}": row['chunk_id']
+                   for row in snapshot.sources if 'retrieval' in row}
+        citations = snapshot.manifest.get('citations', ())
+        # A follow-up about a numbered source must target the actual citation,
+        # not a different hit from the same search. Uncited turns can still
+        # reuse their own original retrieval order.
+        order = citations or snapshot.manifest.get('candidates', ())
+        self.primary_ids = tuple(dict.fromkeys(matches[item['candidate_id']] for item in order
+                                               if item['candidate_id'] in matches))
+
+
+def reuse_sources(task, active_memory, sources):
+    """Resolve a bound turn only within the already authorized, restored source set."""
+    if 'context_digest' not in task:
+        return sources
+    if len(active_memory) != 1:
+        return []
+    eligible = getattr(active_memory[0], 'primary_ids', ())
+    by_id = {chunk.pk: chunk for chunk in sources}
+    if any(pk not in by_id for pk in eligible):
+        return []
+    return [by_id[pk] for pk in eligible]
+
+
 def _memory_turn(content, remaining, *, latest):
     """Keep the last request intact when its answer no longer fits the input window."""
     def size(turn):
@@ -490,24 +523,25 @@ def _memory_turn(content, remaining, *, latest):
         return content, used
     if not latest:
         return None
-    marker = '…〔上轮回答中段省略，涉及文件请重新检索原文〕…'
-    room = remaining - size({**content, 'answer': marker})
+    room = remaining - size({**content, 'answer': ''})
     if room < 0:
         return None
     answer = content['answer']
-    left = room // 2
-    while True:
-        excerpt = answer[:left] + marker + (answer[-left:] if left else '')
+    while room > 0:
+        excerpt = answer_excerpt(answer, room)
+        if not excerpt:
+            return None
         shortened = {**content, 'answer': excerpt}
         used = size(shortened)
         if used <= remaining:
             return shortened, used
-        left //= 2
+        room -= max(used - remaining, room // 16)
+    return None
 
 
 @bind_read_service('read')
 def continuation_memory(user, run, *, before_routing=False):
-    """模型输入保留最近四轮，长答保留原问及首尾。来源失效时整轮丢弃。"""
+    """模型输入保留最近四轮，长答保留原问、要点节选及首尾。来源失效时整轮丢弃。"""
     parent = Conversation.objects.filter(pk=run.conversation_id, owner=user, deleted_at__isnull=True)
     if not parent.exists():
         raise PermissionError('Conversation not found')
@@ -565,7 +599,7 @@ def continuation_memory(user, run, *, before_routing=False):
             break
         content, size = projected
         remaining -= size
-        turns.append(content)
+        turns.append(_HistoryTurn(content, previous.pk, snapshot, requires_live_check=business_answer))
         for chunk in source_rows:
             if context := previous.standard_source_contexts.get(str(chunk.version_id)):
                 chunk.standard_context = context
