@@ -20,7 +20,7 @@ from .asset_access import library_read_available, workspace_history_session
 from .automatic_scope import run_library_ids, run_version_ids
 from .business_receipts import business_clarification_projection, business_content_projection, business_hidden_tasks
 from .run_artifacts import active_stream_prefix, build_run_artifacts_map, empty_artifacts
-from .turn_tasks import dialogue_enabled, enabled as task_run_enabled, task_snapshot
+from .turn_tasks import answer_citations, continuation_links, dialogue_enabled, enabled as task_run_enabled, task_snapshot
 
 
 # Historical compatibility for the pre-semantic router's empty retries.
@@ -320,7 +320,7 @@ def _turn(user, run, *, visible_runs=None):
                 'error_code': current.error_code if answer_visible else '',
                 'created_at': run.created_at.isoformat(),
                 'question': current.question if answer_visible else '',
-                'answer': answer, 'citations': citations,
+                'answer': answer, 'citations': answer_citations(citations, tasks),
                 'last_event_sequence': (current or run).last_event_sequence,
                 'pending_clarification': pending if current and current.status == 'awaiting_input' else None,
                 'clarification_reply': reply_content if answer_visible else None,
@@ -337,7 +337,7 @@ def _turn(user, run, *, visible_runs=None):
             'created_at': run.created_at.isoformat(),
             'question': run.question if available else '',
             'answer': answer, 'last_event_sequence': run.last_event_sequence,
-            'citations': citations, 'tasks': tasks}
+            'citations': answer_citations(citations, tasks), 'tasks': tasks}
 
 
 def conversation_history(user, conversation_id, *, knowledge_base_id=None, before=None, include_activities=False):
@@ -355,8 +355,10 @@ def conversation_history(user, conversation_id, *, knowledge_base_id=None, befor
         available_ids={turn['id'] for turn in result if turn['available']},
         include_activities=include_activities)
     visible = {run.pk: run for run in visible_runs}
+    links = continuation_links(visible_runs)
     for turn in result:
         run = visible.get(turn['id'])
+        turn.update(links.get(turn['id'], {}))
         turn['artifacts'] = artifacts.get(turn['id'], empty_artifacts(include_activities=include_activities))
         turn['stream_prefix'] = active_stream_prefix(user, run, turn['tasks']) if run else None
     _scope(user, knowledge_base_id)

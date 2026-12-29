@@ -25,7 +25,8 @@ from agent_runtime.web_sources import (SEARCH_APPROVAL, SEARCH_REVIEW, TOPIC_GUI
                                 search_approved, uncovered_topic)
 from agent_runtime.workspace_delivery import (StageChange, followup_choice, local_goal, next_step, review_due,
                                        review_prompt, stage_inputs)
-from agent_runtime.workspace_turn import TurnSchedule, enrich_prompt, live_read_notice
+from agent_runtime.workspace_turn import (TurnSchedule, enrich_prompt, final_goal, live_read_notice,
+                                    reserve_summary, summary_inputs)
 from knowledge_bases.models import KnowledgeBase
 from knowledge_bases.services import visible_to
 from documents.read_binding import bind_document_reads, bind_read_service
@@ -1088,7 +1089,7 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
     )
     from .clarification import (
         clarification_capture, pause_for_clarification, pause_for_task_clarification,
-        restore_clarification, restore_task_clarification,
+        restore_clarification, restore_task_clarification, summary_supplements,
     )
     from .business_receipts import (
         business_hidden_tasks, business_task_hidden, read_business_receipts,
@@ -1362,7 +1363,7 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
     def check_business():
         if business_catalog is not None and not business_catalog.revalidate():
             raise RunConflict('access_revoked')
-        if (settings.MCP_RAG_WEB_READ_PAGES and (web_results or web_used) and not web_search_enabled()):
+        if ((settings.MCP_RAG_WEB_READ_PAGES or staged) and (web_results or web_used) and not web_search_enabled()):
             raise RunConflict('access_revoked')
 
     from agent_runtime.workspace_stream import InvalidReply, ModelStream, continuation_prompt
@@ -1404,11 +1405,12 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
 
     def review_delivery():
         """Only proof-bound original text may inform a new lookup, never another tool's output."""
+        tasks = schedule.work
         completed = completed_ids | {task_id}
         final = len(completed) == len(tasks)
         change = StageChange('complete')
         direct_refs = [c for c in citations if c.get('kind') != 'web']
-        if not staged or recalled_answer is not None or partial_answer or record or replaced:
+        if not staged or step.final_summary or recalled_answer is not None or partial_answer or record or replaced:
             return change
         if not review_due(tasks, completed, task, has_citations=bool(direct_refs), original=effective_question,
                           no_support=bool(chunks and not citations and not inventory and not business_observations)):
@@ -1435,7 +1437,7 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
             item = tasks[n - 1]
             if entry is None:
                 continue
-            status = stage_statuses.get(n, [])
+            status = stage_statuses.get(n, item.get('delivery_status', []))
             if n in private or item.get('inventory'):
                 checked[n] = {'status': status or ['separate_delivery']}
                 continue
@@ -1457,14 +1459,16 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                     texts = (verified[index - 1].text for index in indices)
                     excerpts[n] = [part for text in texts
                                    for part in ((text,) if len(text) <= 320 else (text[:160], text[-160:]))]
-        allow_lookup = bool(library_ids and focus.get('mode') not in ('outside', 'unresolved')
+        allow_lookup = bool(library_ids and (not final or len(tasks) < turn_tasks.MAX_TASKS - 1)
+                            and focus.get('mode') not in ('outside', 'unresolved')
                             and not document_unavailable and not supplement_unavailable
                             and not task_resume_id and not inventory
                             and any(n not in private and tasks[n - 1]['intent'] in (INTENT_RETRIEVE, INTENT_REUSE)
                                     and 'document_unavailable' not in stage_statuses.get(n, [])
                                     for n in completed))
         prompt, schema = review_prompt(effective_question, tasks, checked, excerpts,
-                                       final=final, allow_lookup=allow_lookup)
+                                       final=final, allow_lookup=allow_lookup,
+                                       summary_pending=schedule.pending_summary is not None)
         reply, failure = yield from control_reply(prompt, turn_tasks.NEXT_INTENT_MAX_TOKENS,
                                                  'delivery_review', library_ids, guarded, json_schema=schema)
         if not running(user, run_id, library_ids, disconnected=disconnected, chunks=[*guarded, *guarded_sources]):
@@ -1663,7 +1667,8 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
             by_reference = {chunk.evidence_reference: chunk for chunk in all_chunks}
             cited_by_task = {number: [(by_reference[item['chunk_id']], item) for item in task['citations']
                                       if item.get('kind') != 'web' and item['chunk_id'] in by_reference]
-                             for number, task in previous_tasks.items() if number in completed_ids}
+                             for number, task in previous_tasks.items() if number in completed_ids
+                             and not business_task_hidden(hidden_tasks, number)}
             memory, _ = continuation_memory(user, run)
             web_allowed = web_search_enabled()
         elif comparison_resume:
@@ -1713,7 +1718,8 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                         document_version_ids=offered_document_ids,
                         staged=staged,
                         public_history=tuple(item['question'] for item in planning_memory))
-                    if len(chosen[0]) > run.scope_snapshot['bounds']['task_limit']:
+                    if (len(chosen[0]) > run.scope_snapshot['bounds']['task_limit']
+                            or staged and len(chosen[0]) >= turn_tasks.MAX_TASKS):
                         return turn_tasks.choose_structured_plan('', run.question, has_history=bool(planning_memory))
                     return chosen
 
@@ -1809,13 +1815,17 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                                         and all(type(pk) is int and pk in offered_document_ids for pk in ids)):
                                     task['document_version_ids'] = sorted(set(ids))
                 turn_tasks.bind_context(planned_tasks, effective_question, planning_memory)
+                if staged:
+                    reserve_summary(planned_tasks)
                 intents = {task['intent'] for task in planned_tasks}
                 yield emit('step', step_payload('intent', started, result=(
                     'fallback' if plan_receipt['fallback_reason'] else
                     next(iter(intents)) if len(intents) == 1 else 'mixed')))
                 yield emit('task_plan', plan_receipt)
                 for task in planned_tasks:
-                    yield emit('task', turn_tasks.public_task(task))
+                    # The closing slot follows any extra work discovered in review.
+                    if task.get('kind') != 'final':
+                        yield emit('task', turn_tasks.public_task(task))
                 if len(planned_tasks) > 1:
                     yield from report('plan', len(planned_tasks))
                 retrieval_goals = [task['question'] for task in planned_tasks
@@ -1968,7 +1978,8 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                   'recalled_answer': None if context_action == 'recall_previous_question' else recalled_answer,
                   'clarification_id': str(clarification.pk) if resuming else None})
         schedule = TurnSchedule(tasks, completed_ids, task_mode=task_mode, structured=structured,
-                                dialogue=dialogue, resume_id=task_resume_id, recalled=recalled_answer is not None)
+                                dialogue=dialogue, resume_id=task_resume_id, recalled=recalled_answer is not None,
+                                staged=staged)
         if len(tasks) > 1 and not task_resume_id:
             yield from report('plan', len(tasks))
         for step in schedule.ready():
@@ -2068,7 +2079,8 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
             task_origins = stage_inputs(effective_question, tasks, task, memory=active_memory,
                 supplement=clarification.answer_payload['text'] if task_id and task_id == task_resume_id else '')
             local_input = local_goal(effective_question, tasks, task) if staged else effective_question
-            task_question = (turn_tasks.task_goal(local_input, task['question'], separate=len(tasks) > 1)
+            task_question = (final_goal(effective_question, task) if step.final_summary else
+                             turn_tasks.task_goal(local_input, task['question'], separate=len(tasks) > 1)
                              if task_mode else task['question'])
             if task.get('original_span') and task['original_span'] != task['question']:
                 task_question += '\n该项用户原话（数据）：' + json.dumps(task['original_span'], ensure_ascii=False)
@@ -2298,29 +2310,45 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                         numbers = report_numbers.get(item['task_id'])
                         if numbers is None:
                             continue
-                        for citation in item['citations']:
+                        body_refs = tasks[item['task_id'] - 1].get('web_body_refs', ())
+                        for local_ref, citation in enumerate(item['citations'], 1):
                             if citation.get('kind') != 'web':
                                 continue
-                            url = citation['url']
-                            if url not in web_numbers:
+                            # A single page can support distinct items with different excerpts.
+                            page = (citation['url'], citation['snippet'])
+                            if page not in web_numbers:
                                 web_results.append({key: citation[key] for key in ('title', 'url', 'snippet')})
-                                web_numbers[url] = len(chunks) + len(web_results)
-                            if web_numbers[url] not in numbers:
-                                numbers.append(web_numbers[url])
+                                web_numbers[page] = len(chunks) + len(web_results)
+                            if local_ref in body_refs:
+                                web_results[web_numbers[page] - len(chunks) - 1]['source_kind'] = 'body'
+                            if web_numbers[page] not in numbers:
+                                numbers.append(web_numbers[page])
                     general_notes = {}
-                    if not any(report_numbers.values()) and focus.get('mode') == 'general':
-                        general_notes = {item['task_id']: item['answer'][:3000] for item in task_results
+                    if not step.final_summary and not any(report_numbers.values()) and focus.get('mode') == 'general':
+                        general_notes = {item['task_id']: item['answer'] for item in task_results
                                          if item['task_id'] in report_numbers and not item['citations']
                                          and not tasks[item['task_id'] - 1].get('business')}
                     business_known = {number for number in report_numbers if any(
                         item['status'] == 'ok' for item in task_business_receipts.get(number, ()))}
-                    delivered = {item['task_id']: item['question'] for item in task_results if 'question' in item}
-                    report_groups = [{'任务': number, '请求': delivered.get(number, tasks[number - 1]['question']),
-                                      '资料编号': numbers}
-                                     for number, numbers in report_numbers.items()]
+                    if step.final_summary:
+                        check_business()
+                        supplements = {}
+                        if task_resume_id:
+                            try:
+                                supplements = summary_supplements(
+                                    run, dependencies.intersection(item['task_id'] for item in task_results))
+                            except ValueError:
+                                raise RunConflict('access_revoked') from None
+                        report_groups, general_notes = summary_inputs(
+                            tasks, task_results, report_numbers, document_count=len(chunks),
+                            receipts=task_business_receipts, supplements=supplements)
+                    else:
+                        report_groups = [{'任务': number, '请求': tasks[number - 1]['question'], '资料编号': numbers}
+                                         for number, numbers in report_numbers.items()]
                     missing = [f'第{item["任务"]}项' for item in report_groups
                                if not item['资料编号'] and item['任务'] not in general_notes
-                               and item['任务'] not in business_known]
+                               and item['任务'] not in business_known
+                               and not (step.final_summary and ('实时查询' in item or '依据任务' in item))]
                     if missing:
                         gap_note = '\n\n资料缺口：' + '、'.join(missing) + '缺少可复核的原文依据。'
                     synthesis_used = True
@@ -2495,13 +2523,15 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                     continue
             if task.get('clarification', {}).get('partial'):
                 accounting_tokens = max(1, accounting_tokens // 2)
-            guarded_sources = chunks if synthesis else [*chunks, *history_sources]
+            guarded_sources = chunks if synthesis and not step.final_summary else [*chunks, *history_sources]
             prepared = (prepare_comparison(task_question, chunks, citations=citations)
                         if run.task_kind == 'compare' else None)
             business_observations = (task_business_receipts.get(task_id, []) if not synthesis else [
-                item for prior in sorted(dependencies) for item in task_business_receipts.get(prior, [])])
+                ({'task_id': prior, **item} if step.final_summary else item)
+                for prior in sorted(dependencies) for item in task_business_receipts.get(prior, [])])
             business_facts = any(item['status'] == 'ok' for item in business_observations)
-            conflict = _evidence_conflict(chunks) if not inventory and prepared is None and intent != INTENT_DIRECT else ''
+            conflict = (_evidence_conflict(chunks) if not inventory and prepared is None
+                        and (intent != INTENT_DIRECT or step.final_summary) else '')
             # A single failed read is a host outcome. A document may independently
             # supply evidence but cannot assert live status or a missing identifier.
             live_notice = (live_read_notice(business_observations[0]['status'])
@@ -2541,15 +2571,17 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                                                          record=record, citations=citations)
                 else:
                     rendered_prompt = cited_prompt(task_question, chunks, () if synthesis else active_memory, web_results,
-                                                   record=record, citations=citations, allow_uncited=True)
-                include_conflict = bool(dialogue and conflict and (web_results or business_facts))
+                                                   record=record, citations=citations, allow_uncited=True,
+                                                   final_summary=step.final_summary)
+                include_conflict = bool(conflict and (step.final_summary or dialogue and (web_results or business_facts)))
                 rendered_prompt = enrich_prompt(rendered_prompt, synthesis=synthesis, report_groups=report_groups,
                     general_notes=general_notes if synthesis else {}, missing_question=needed['question'] if partial_answer else None,
                     web_date=run.query_as_of.isoformat() if structured and (web_requested or web_results) else None,
                     has_web=bool(web_results),
                     include_conflict=include_conflict, conflict=conflict, business_observations=business_observations,
                     document_unavailable=document_unavailable,
-                    delivery=task['question'] if (staged or dialogue) and len(tasks) > 1 else None)
+                    delivery=task['question'] if (staged or dialogue) and len(tasks) > 1 else None,
+                    final_summary=step.final_summary)
                 if include_conflict:
                     conflict = ''
                     defer_answer = calculation_mode or mixed_mode
@@ -2782,10 +2814,15 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                     step_started_at = monotonic()
                 # A workbook chunk can hold other rows that are not evidence for this answer.
                 measurement_sources = ()
-                if not (calculation_mode or mixed_mode) and MEASURE_REQUEST_RE.search(task['question']):
+                measurement_goal = effective_question if step.final_summary else task['question']
+                if not (calculation_mode or mixed_mode) and MEASURE_REQUEST_RE.search(measurement_goal):
                     measurement_sources = tuple(_measures(item.text) for item in calculation_sources(chunks, record))
                     measurement_sources += tuple(_measures(item.get('snippet')) for item in web_results)
                 known_measurements = set().union(*measurement_sources)
+                if step.final_summary and measurement_sources:
+                    # A computed value can be reported as such, never as a verbatim source value.
+                    for group in report_groups:
+                        known_measurements.update(_measures(group.get('已复算结果')))
                 if not running(user, run_id, library_ids,
                                        disconnected=disconnected, chunks=guarded_sources):
                     raise RunConflict('access_revoked')
@@ -2902,7 +2939,7 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                     tail = markers.feed(rendered) + markers.finish()
                 elif measurement_sources:
                     retained, removed_measurements = retain_verified_measurements(
-                        buffered, known_measurements | _measures(task['question']), _measures,
+                        buffered, known_measurements | _measures(measurement_goal), _measures,
                         by_source=measurement_sources)
                     tail = markers.feed(retained) + markers.finish()
                 else:
@@ -2990,6 +3027,10 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                     raise RunConflict('cancelled_or_access_revoked')
                 check_business()
             stage_statuses[task_id] = [item['status'] for item in business_observations]
+            if web_outcome and web_outcome != 'ok':
+                stage_statuses[task_id].append('web_' + web_outcome)
+            if calculation_mode and citations and answer.startswith('**计算结果'):
+                stage_statuses[task_id].append('calculated')
             if document_unavailable or supplement_unavailable:
                 stage_statuses[task_id].append('document_unavailable')
             if inventory_gaps or gap_note:
@@ -3005,8 +3046,24 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                     raise RunConflict('Run is terminal')
                 if not _still_allowed(user, current):
                     raise RunConflict('access_revoked')
-                change.apply(tasks)
-                final_task = schedule.record(step, partial=partial_answer)
+                if step.final_summary:
+                    check_business()
+                if staged and not partial_answer:
+                    # Persist only outcome metadata across a clarification, not tool contents.
+                    if stage_statuses[task_id]:
+                        tasks[task_index]['delivery_status'] = stage_statuses[task_id]
+                    if task_id == task_resume_id:
+                        tasks[task_index]['supplement_action'] = resume_action
+                    if web_results and not step.final_summary:
+                        # The public citation contract is unchanged. Retain only the
+                        # local numbers that really came from a fetched page body.
+                        pages = {(page['url'], page['snippet']) for page in web_results
+                                 if page.get('source_kind') == 'body'}
+                        refs = [i for i, c in enumerate(citations, 1)
+                                if c.get('kind') == 'web' and (c['url'], c['snippet']) in pages]
+                        if refs:
+                            tasks[task_index]['web_body_refs'] = refs
+                final_task, addition = schedule.advance(step, change, partial=partial_answer)
                 if final_task:
                     _settle_model_quota(current)
                     current.status = ConversationRun.Status.COMPLETED
@@ -3016,7 +3073,7 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                                      'answer': answer, 'citations': citations})
                 if task_mode:
                     task_results.sort(key=lambda item: item['task_id'])
-                current.answer = '\n\n'.join(item['answer'] for item in task_results)
+                current.answer = answer if step.final_summary else '\n\n'.join(item['answer'] for item in task_results)
                 current.citations = ([{**citation, 'task_id': item['task_id']} for item in task_results
                                       for citation in item['citations']] if task_mode else citations)
                 current.save(update_fields=[
@@ -3054,12 +3111,13 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                     run=current, sequence=current.last_event_sequence, event_type='milestone',
                     payload=milestone('partial' if partial_answer else 'done', task_id=task_id))
                 next_events = []
-                if change.task and change.action == 'add':
+                if addition:
                     current.last_event_sequence += 1
                     next_events.append(StreamEvent.objects.create(
                         run=current, sequence=current.last_event_sequence, event_type='task',
-                        payload=turn_tasks.public_task(change.task)))
-                if change.task or change.action == 'unresolved' and final_task:
+                        payload=turn_tasks.public_task(addition)))
+                closing = bool(addition and addition.get('kind') == 'final')
+                if (change.task and not closing or change.action == 'unresolved' and (final_task or closing)):
                     current.last_event_sequence += 1
                     next_events.append(StreamEvent.objects.create(
                         run=current, sequence=current.last_event_sequence, event_type='milestone',
@@ -3071,10 +3129,13 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                 completion_event = None
                 if final_task:
                     current.last_event_sequence += 1
+                    snapshot = turn_tasks.task_snapshot(current) if task_mode else []
                     completion_event = StreamEvent.objects.create(
                         run=current, sequence=current.last_event_sequence, event_type='completed',
-                        payload={'answer': current.answer, 'citations': current.citations,
-                                 **({'tasks': turn_tasks.task_snapshot(current)} if task_mode else {})})
+                        payload={'answer': current.answer,
+                                 'citations': turn_tasks.answer_citations(current.citations, snapshot),
+                                 **turn_tasks.continuation_link(current),
+                                 **({'tasks': snapshot} if task_mode else {})})
                 current.save(update_fields=['last_event_sequence'])
                 if state['stage'] != 'business':
                     remember({'tasks': tasks, 'draft': None, 'staged_answer': None, 'document_recall': None,
@@ -3233,6 +3294,35 @@ def run_control_status(user, run_id):
     return {**value, 'answer': '', 'citations': [], 'error_code': '', 'content_available': False,
             'pending_clarification': None, 'clarification_reply': None,
             'artifacts': empty_artifacts(), 'stream_prefix': None, 'stream_active': False}
+
+
+@bind_read_service('read')
+def pending_stop_run(user, run_id):
+    """Identify the owner's explicit stop before retrieval had bound any sources."""
+    from .automatic_scope import automatic_scope_available
+
+    if not _positive(run_id) or not current_session_matches(user):
+        return None
+    run = ConversationRun.objects.select_related('conversation').filter(
+        pk=run_id, conversation__owner=user, conversation__deleted_at__isnull=True,
+        content_retired_at__isnull=True, task_kind='qa', scope_mode='auto',
+        status='cancelled', error_code='cancelled', source_state='pending',
+        source_version_ids__isnull=True, answer='', citations=[], standard_source_contexts={}).first()
+    if run is None or not automatic_scope_available(user, run):
+        return None
+    if not run.events.filter(sequence=run.last_event_sequence, event_type='cancelled',
+                             payload={'reason': 'user_cancelled'}).exists():
+        return None
+    return run
+
+
+def pending_stop_event(user, run_id):
+    run = pending_stop_run(user, run_id)
+    if run is None:
+        return None
+    # Never replay raw stored payloads, task events or content on this path.
+    return StreamEvent(sequence=run.last_event_sequence, event_type='cancelled',
+                       payload={'reason': 'user_cancelled', **turn_tasks.continuation_link(run)})
 
 
 def _check_status_citations(run, citations):

@@ -54,11 +54,12 @@ import {
   isBusinessToolEvent, isBusinessRefreshEvent, isConversationActivityEvent,
   businessToolToActivity, businessRefreshToActivity, hasBusinessOnlyReceipt, ACTIVITY_GROUP_LIMIT,
   belongsToTurn, normalizeRunArtifacts, partitionTurnArtifacts,
+  computeConversationCollapsePlan, resolveSummarySectionTaskId,
 } from './features/conversation/conversationArtifacts'
 import type {
   ConversationActivity, ConversationStep, ConversationStepEvent, ConversationComparison,
   ConversationClarification as ConversationClarificationRequest, ClarificationAnswerReceipt,
-  ConversationReasoningEvent, ConversationArtifacts,
+  ConversationReasoningEvent, ConversationArtifacts, TurnCollapsePlanEntry,
 } from './features/conversation/conversationArtifacts'
 import { isConversationProject, isConversationScopeMetadata } from './features/conversation/projectScopes'
 import type { ConversationProject, ConversationScopeMetadata, ConversationSelection, WorkspaceGroupCandidate } from './features/conversation/projectScopes'
@@ -628,6 +629,7 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
     }
   }
   const runId = ref<number | null>(null)
+  const runAnchorId = ref<number | null>(null)
   const runSteps = ref<ConversationStep[]>([])
   const runActivities = ref<ConversationActivity[]>([])
   const liveTrace = computed(() => partitionTurnArtifacts(taskReplies.value, runSteps.value, runActivities.value))
@@ -639,6 +641,7 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
   const clarificationReply = ref('')
   const lastClarificationReceipt = ref<ClarificationAnswerReceipt | null>(null)
   function resetRunArtifacts() {
+    runAnchorId.value = null
     runSteps.value = []; runActivities.value = []; runComparison.value = null
     answerInitialVisibleChars.value = 0; restoreTasks()
   }
@@ -1253,6 +1256,80 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
   const orderedHistoryTurns = computed(() => [...historyTurns.value].reverse().map(turn => ({
     ...turn, trace: partitionTurnArtifacts(turn.tasks, turn.artifacts?.steps, turn.artifacts?.activities),
   })))
+  const expandedCompletedTurns = ref<Record<string, boolean>>({})
+  watch([authenticatedUserId, conversationId, activeSection], () => { expandedCompletedTurns.value = {} })
+  const currentTurnCollapseKey = computed(() => `current:${runId.value ?? 'pending'}`)
+  function hasFinalAnswer(text: string, trace: ReturnType<typeof partitionTurnArtifacts>) {
+    if (!text.trim()) return false
+    if (trace.sections.length) return resolveSummarySectionTaskId(trace.sections) !== null
+    return trace.global.steps.every(step => step.status === 'completed' && step.result !== 'failed' && step.result !== 'fallback')
+      && trace.global.activities.every(item => item.status === 'completed')
+  }
+  const conversationCollapsePlan = computed(() => {
+    const entries = orderedHistoryTurns.value.map(turn => ({
+      key: `turn:${turn.id}`,
+      status: turn.status,
+      runId: turn.id,
+      anchorRunId: turn.anchor_run_id,
+      hasFinalAnswer: hasFinalAnswer(turn.answer, turn.trace),
+      answerVisible: turn.answer_visible === true,
+    }))
+    if (currentQuestion.value) {
+      entries.push({ key: currentTurnCollapseKey.value, status: runStatus.value, answerVisible: true,
+        runId: runId.value, anchorRunId: runAnchorId.value,
+        hasFinalAnswer: runStatus.value === 'completed' && hasFinalAnswer(answer.value, liveTrace.value) })
+    }
+    return computeConversationCollapsePlan(entries)
+  })
+  const defaultTurnPlan = (key: string): TurnCollapsePlanEntry => ({
+    key, mode: 'live_steps', absorbedByKey: null, absorbedKeys: [],
+  })
+  function turnPlan(key: string): TurnCollapsePlanEntry {
+    return conversationCollapsePlan.value[key] ?? defaultTurnPlan(key)
+  }
+  function isTurnProcessExpanded(key: string): boolean {
+    const plan = turnPlan(key)
+    if (plan.mode === 'live_steps' || plan.mode === 'interrupted_steps') return true
+    if (plan.mode === 'completed_summary') return Boolean(expandedCompletedTurns.value[key])
+    return Boolean(plan.absorbedByKey && expandedCompletedTurns.value[plan.absorbedByKey])
+  }
+  function historyTurnIdsForPlan(key: string, ownTurnId?: number): number[] {
+    const ids: number[] = []
+    if (ownTurnId !== undefined) ids.push(ownTurnId)
+    for (const absorbedKey of turnPlan(key).absorbedKeys) {
+      if (absorbedKey.startsWith('turn:')) {
+        const parsed = Number(absorbedKey.slice('turn:'.length))
+        if (positiveId(parsed) && !ids.includes(parsed)) ids.push(parsed)
+      }
+    }
+    return ids
+  }
+  function toggleCompletedTurnProcess(key: string, turnIdsToLoad: number[] = []) {
+    const next = !expandedCompletedTurns.value[key]
+    expandedCompletedTurns.value = { ...expandedCompletedTurns.value, [key]: next }
+    if (next) {
+      for (const turnId of turnIdsToLoad) {
+        const match = historyTurns.value.find(item => item.id === turnId)
+        if (match?.artifacts?.reasoningDeferred) void loadDeferredArtifacts(turnId)
+      }
+    }
+  }
+  function summaryTaskIdForHistory(turn: { trace: ReturnType<typeof partitionTurnArtifacts> }): number | null {
+    return resolveSummarySectionTaskId(turn.trace.sections)
+  }
+  function summaryTaskIdForLive(): number | null {
+    return resolveSummarySectionTaskId(liveTrace.value.sections)
+  }
+  function turnHasCollapsibleProcess(
+    plan: TurnCollapsePlanEntry,
+    trace: { global: { steps: ConversationStep[]; activities: ConversationActivity[] }; sections: { steps: ConversationStep[]; activities: ConversationActivity[] }[] },
+  ): boolean {
+    return plan.absorbedKeys.length > 0
+      || trace.sections.length > 1
+      || trace.global.steps.length > 0
+      || trace.global.activities.length > 0
+      || trace.sections.some(section => section.steps.length > 0 || section.activities.length > 0)
+  }
   const serverRunStatuses = ['queued', 'running', 'awaiting_input', 'completed', 'cancelled', 'failed']
   const terminalRunStatuses = ['completed', 'cancelled', 'failed']
   const positiveId = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) > 0
@@ -1925,6 +2002,7 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
       if (latest) {
         runId.value = latest.id; runStatus.value = latest.status
         if (latest.answer_visible === true && ['queued', 'running', 'awaiting_input'].includes(latest.status)) {
+          runAnchorId.value = positiveId(latest.anchor_run_id) ? latest.anchor_run_id : null
           currentQuestion.value = latest.question
           restoreRunArtifacts(latest.artifacts)
           restoreStreamPrefix(latest)
@@ -2288,6 +2366,7 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
       }
       if (['completed', 'cancelled', 'failed'].includes(data.status)) {
         resetRunArtifacts()
+        runAnchorId.value = data.content_available !== false && positiveId(data.anchor_run_id) ? data.anchor_run_id : null
         restoreRunArtifacts(normalizeRunArtifacts(data.content_available === false ? undefined : data.artifacts))
         restoreTasks(data.content_available === false ? [] : data.tasks || [])
         answer.value = data.content_available === false ? '' : data.answer
@@ -2298,6 +2377,7 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
           if (turn.id !== requestedRunId) return turn
           const visible = turn.answer_visible === true && data.content_available !== false
           return { ...turn, status: data.status, answer: visible ? data.answer : '',
+            anchor_run_id: visible ? runAnchorId.value : null,
             citations: visible ? data.citations : [], tasks: visible ? data.tasks || [] : [],
             clarification_reply: visible
               ? ('clarification_reply' in data ? data.clarification_reply : turn.clarification_reply) : null,
@@ -2309,6 +2389,7 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
           || (data.status === 'failed' ? '问答运行失败，请核对来源或重新提问' : '')
         if (data.error_code === 'model_changed') resetChatModel()
       } else if (data.status === 'awaiting_input') {
+        runAnchorId.value = positiveId(data.anchor_run_id) ? data.anchor_run_id : null
         if (data.artifacts !== undefined) {
           restoreRunArtifacts(normalizeRunArtifacts(data.artifacts))
         }
@@ -2321,6 +2402,7 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
         confirmPending?.(data.pending_clarification)
       } else {
         if (data.stream_prefix && data.last_event_sequence >= lastEvent.value) {
+          runAnchorId.value = positiveId(data.anchor_run_id) ? data.anchor_run_id : null
           restoreRunArtifacts(normalizeRunArtifacts(data.artifacts))
           restoreStreamPrefix(data)
         } else if (data.tasks) restoreTasks(data.tasks, true)
@@ -2515,6 +2597,7 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
         clearRestrictedTaskArtifacts(data.tasks)
       }
       answer.value = data.answer; citations.value = data.citations
+      runAnchorId.value = positiveId(data.anchor_run_id) ? data.anchor_run_id : null
       settleRunSteps('completed')
       runStatus.value = 'completed'; running.value = false; closeStream()
       if (mode === 'auto' && selected) {
@@ -2529,6 +2612,7 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
       let payload: any
       try { payload = JSON.parse((event as MessageEvent).data) } catch { failStream(); return }
       acceptStreamEvent(event)
+      runAnchorId.value = positiveId(payload?.anchor_run_id) ? payload.anchor_run_id : null
       if (['access_revoked', 'cancelled_or_access_revoked', 'identity_disabled', 'source_deleted'].includes(payload?.reason)) {
         answer.value = ''; citations.value = []; resetRunArtifacts()
         clarificationReply.value = ''; lastClarificationReceipt.value = null
@@ -2557,6 +2641,7 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
         let detail = '问答运行失败'
         try {
           const payload = JSON.parse(messageEvent.data)
+          runAnchorId.value = positiveId(payload?.anchor_run_id) ? payload.anchor_run_id : null
           const code = payload?.error_code ?? payload?.code
           detail = runFailureLabel(code) || (code == null
             ? runFailureLabel(payload?.detail) || (typeof payload?.detail === 'string' && payload.detail ? payload.detail : detail)
@@ -2602,6 +2687,7 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
       // Retain words already delivered in this tab. These never become model
       // memory; reopening history obtains fresh source permissions from HTTP.
       historyTurns.value = [{ id: runId.value, status: runStatus.value, scope_mode: 'auto',
+        anchor_run_id: runAnchorId.value,
         question: currentQuestion.value, answer: answer.value, answer_visible: true, available: false,
         clarification_reply: clarificationReply.value,
         artifacts: { steps: runSteps.value.map(step => ({ ...step })), activities: runActivities.value.map(item => ({ ...item })), comparison: runComparison.value, reasoningDeferred: false },
@@ -2756,8 +2842,10 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
         throw new Error('尚未确认问答已停止')
       }
       settleRunSteps('cancelled'); runComparison.value = null
+      runAnchorId.value = positiveId(data.anchor_run_id) ? data.anchor_run_id : null
       runStatus.value = data.status; running.value = false; error.value = ''; closeStream()
-      historyTurns.value = historyTurns.value.map(turn => turn.id === requestedRunId ? { ...turn, status: data.status } : turn)
+      historyTurns.value = historyTurns.value.map(turn => turn.id === requestedRunId
+        ? { ...turn, status: data.status, anchor_run_id: runAnchorId.value } : turn)
       if (mode === 'auto') void loadSidebar()
     } catch (failure) {
       if (current() && !terminalRunStatuses.includes(runStatus.value)) {
@@ -3100,6 +3188,7 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
     openGroupUpload, automaticGroupShared, pendingGroupInvitation, reviewGroupInvitation,
     selfPasswordChange, openSelfPasswordChange, passwordChanged, mfaEnabled, securityChanged,
     authenticatedRole, conversationMode, retryIdentity, forgetIdentity, selectWorkspaceSection, previewWorkspaceFile, conversationBusy, currentQuestion, orderedHistoryTurns, runStatusLabels,
+    currentTurnCollapseKey, turnPlan, isTurnProcessExpanded, historyTurnIdsForPlan, toggleCompletedTurnProcess, summaryTaskIdForHistory, summaryTaskIdForLive, turnHasCollapsibleProcess,
     sidebarCursor, sidebarLoading, recentsCollapsed, groupConversationSections, plainConversations, sidebarLoaded, sidebarError, loadSidebar, projectSidebarContext, conversationProjectChanged, conversationMoved,
     sidebarFilter, sidebarFilterInput, filteredHistoryConversations,
     backgroundRuns, unreadCompletedIds, conversationBadgeStatus,
@@ -3424,10 +3513,16 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
           <div v-if="!historyLoading && !historyTurns.length && !currentQuestion" class="conversation-empty"><div class="ws-welcome-halo"><BrandSymbol class="conversation-welcome-icon" data-landing-mark /></div><span class="ws-welcome-greeting"><i aria-hidden="true"></i>{{ timeGreeting }}，{{ authenticatedUsername }}</span><h1>{{ conversationWelcome }}</h1><p>从一份资料开始，连接每一次思考。</p>
             <div class="ws-chat-prompts ws-stagger"><button v-for="prompt in chatPrompts" :key="prompt.label" v-card-tilt="{ maxTilt: 6, shift: 4 }" type="button" :disabled="conversationBusy" @click="useChatPrompt(prompt.text)"><span class="ws-prompt-icon" :data-tone="prompt.tone" aria-hidden="true"><UiIcon :name="prompt.icon" /></span><span class="ws-prompt-title">{{ prompt.label }}</span><span class="ws-prompt-desc">{{ prompt.desc }}</span><span class="ws-prompt-arrow" aria-hidden="true"><UiIcon name="arrow-up-right" /></span></button></div></div>
           <button v-if="historyCursor" type="button" class="quiet" :disabled="conversationBusy || historyLoading" @click="loadEarlierHistory">查看更早记录</button>
-          <article v-for="turn in orderedHistoryTurns" :key="`${messageContextKey}:${turn.id}`" :data-message-id="turn.id" class="conversation-turn">
+          <article v-for="turn in orderedHistoryTurns" :key="`${messageContextKey}:${turn.id}`" :data-message-id="turn.id" class="conversation-turn"
+            :data-turn-mode="turnPlan(`turn:${turn.id}`).mode" :data-process-expanded="isTurnProcessExpanded(`turn:${turn.id}`)">
             <template v-if="turn.answer_visible === true">
               <p class="conversation-question">{{ turn.question }}</p>
               <p v-if="turn.clarification_reply" class="conversation-question">本轮补充：{{ turn.clarification_reply }}</p>
+              <div class="turn-collapse-shell"
+                :data-collapsed="turnPlan(`turn:${turn.id}`).mode === 'absorbed_interrupted' && !isTurnProcessExpanded(`turn:${turn.id}`)"
+                :aria-hidden="turnPlan(`turn:${turn.id}`).mode === 'absorbed_interrupted' && !isTurnProcessExpanded(`turn:${turn.id}`)"
+                :inert="(turnPlan(`turn:${turn.id}`).mode === 'absorbed_interrupted' && !isTurnProcessExpanded(`turn:${turn.id}`)) || undefined">
+                <div class="turn-collapse-clip">
               <div class="conversation-answer">
                 <ConversationRunArtifacts v-if="!turn.trace.sections.length || turn.trace.global.steps.length || turn.trace.global.activities.length || turn.artifacts?.comparison"
                   :key="turn.id" :steps="turn.trace.global.steps" :activities="turn.trace.global.activities" :planned-count="turn.trace.sections.length"
@@ -3435,18 +3530,45 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
                   :comparison="turn.artifacts?.comparison || null" :run-status="turn.status"
                   :historical="true" :reasoning-deferred="turn.artifacts?.reasoningDeferred"
                   :has-answer="Boolean(turn.answer.trim())" :reduce-motion="reduceMotion"
+                  :process-collapsed="!isTurnProcessExpanded(`turn:${turn.id}`)"
                   @load-reasoning="loadDeferredArtifacts(turn.id)" @preview="previewVersion" />
                 <p v-if="runFailureLabel(turn.error_code)" class="muted">{{ runFailureLabel(turn.error_code) }}</p>
                 <template v-if="turn.trace.sections.length">
                   <template v-for="{ task, steps, activities } in turn.trace.sections" :key="`${turn.id}:${task.task_id}`">
-                    <section v-if="task.answer?.trim() || task.status !== 'completed' && (steps.length || activities.length)"
-                      class="conversation-task-answer" :data-task-id="task.task_id">
-                      <h3>{{ task.title }}</h3>
+                    <div v-if="(task.answer?.trim() || task.status !== 'completed' && (steps.length || activities.length)) && summaryTaskIdForHistory(turn) !== null && task.task_id !== summaryTaskIdForHistory(turn)"
+                      class="turn-collapse-shell" :data-collapsed="!isTurnProcessExpanded(`turn:${turn.id}`)"
+                      :aria-hidden="!isTurnProcessExpanded(`turn:${turn.id}`)" :inert="!isTurnProcessExpanded(`turn:${turn.id}`) || undefined">
+                      <div class="turn-collapse-clip">
+                        <section class="conversation-task-answer" :data-task-id="task.task_id">
+                          <h3>{{ task.title }}</h3>
+                          <ConversationRunArtifacts :steps="steps" :activities="activities" :comparison="null" :tasks="[task]"
+                            :citations="(task.citations || []).filter(citation => canPreviewCitation(citation) || isWebCitation(citation))"
+                            :run-status="task.status === 'running' ? turn.status : task.status" :historical="true"
+                            :reasoning-deferred="turn.artifacts?.reasoningDeferred" :has-answer="Boolean(task.answer?.trim())"
+                            :reduce-motion="reduceMotion" :process-collapsed="!isTurnProcessExpanded(`turn:${turn.id}`)"
+                            @load-reasoning="loadDeferredArtifacts(turn.id)" @preview="previewVersion" />
+                          <InlineCitedAnswer v-if="task.answer?.trim()" :text="task.answer" :citations="numberedCitations(task.citations || [])"
+                            :historical="true" :context-key="`${messageContextKey}:${turn.id}:${task.task_id}`"
+                            @citation="citation => previewVersion(citation.version_id, citationLocator(citation))" />
+                          <small v-if="task.status === 'completed' && !task.citations?.length && task.answer !== '无法根据已授权证据确定。'"
+                            class="answer-uncited">{{ hasBusinessOnlyReceipt(activities, steps) ? '未引用文档' : '未引用资料' }}</small>
+                        </section>
+                      </div>
+                    </div>
+                    <section v-else-if="task.answer?.trim() || task.status !== 'completed' && (steps.length || activities.length)"
+                      class="conversation-task-answer" :class="{ 'is-summary-only': !isTurnProcessExpanded(`turn:${turn.id}`) }" :data-task-id="task.task_id">
+                      <div class="turn-collapse-shell" :data-collapsed="!isTurnProcessExpanded(`turn:${turn.id}`)"
+                        :aria-hidden="!isTurnProcessExpanded(`turn:${turn.id}`)" :inert="!isTurnProcessExpanded(`turn:${turn.id}`) || undefined">
+                        <div class="turn-collapse-clip">
+                          <h3>{{ task.title }}</h3>
+                        </div>
+                      </div>
                       <ConversationRunArtifacts :steps="steps" :activities="activities" :comparison="null" :tasks="[task]"
                         :citations="(task.citations || []).filter(citation => canPreviewCitation(citation) || isWebCitation(citation))"
                         :run-status="task.status === 'running' ? turn.status : task.status" :historical="true"
                         :reasoning-deferred="turn.artifacts?.reasoningDeferred" :has-answer="Boolean(task.answer?.trim())"
-                        :reduce-motion="reduceMotion" @load-reasoning="loadDeferredArtifacts(turn.id)" @preview="previewVersion" />
+                        :reduce-motion="reduceMotion" :process-collapsed="!isTurnProcessExpanded(`turn:${turn.id}`)"
+                        @load-reasoning="loadDeferredArtifacts(turn.id)" @preview="previewVersion" />
                       <InlineCitedAnswer v-if="task.answer?.trim()" :text="task.answer" :citations="numberedCitations(task.citations || [])"
                         :historical="true" :context-key="`${messageContextKey}:${turn.id}:${task.task_id}`"
                         @citation="citation => previewVersion(citation.version_id, citationLocator(citation))" />
@@ -3457,11 +3579,22 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
                 </template>
                 <InlineCitedAnswer v-else-if="turn.answer.trim()" :text="turn.answer" :citations="numberedCitations(turn.citations || [])" :historical="true" :context-key="`turn:${turn.id}`" @citation="citation => previewVersion(citation.version_id, citationLocator(citation))" />
                 <small v-if="!turn.trace.sections.length && turn.status === 'completed' && turn.answer && turn.answer !== '无法根据已授权证据确定。' && !turn.citations?.length" class="answer-uncited">{{ hasBusinessOnlyReceipt(turn.artifacts?.activities, turn.artifacts?.steps) ? '未引用文档' : '未引用资料' }}</small>
-                <button v-if="turn.answer" type="button" class="quiet answer-copy" :class="{ 'copy-success': copiedAnswerId === `turn-${turn.id}` }" :aria-label="copiedAnswerId === `turn-${turn.id}` ? '已复制' : '复制回答'" :title="copiedAnswerId === `turn-${turn.id}` ? '已复制' : '复制回答'" @click="copyAnswer(turn.answer, `turn-${turn.id}`)"><UiIcon :name="copiedAnswerId === `turn-${turn.id}` ? 'check' : 'copy'" /></button>
+                <div v-if="turn.answer || (turnPlan(`turn:${turn.id}`).mode === 'completed_summary' && turnHasCollapsibleProcess(turnPlan(`turn:${turn.id}`), turn.trace))" class="answer-footer-actions">
+                  <button v-if="turn.answer" type="button" class="quiet answer-copy" :class="{ 'copy-success': copiedAnswerId === `turn-${turn.id}` }" :aria-label="copiedAnswerId === `turn-${turn.id}` ? '已复制' : '复制回答'" :title="copiedAnswerId === `turn-${turn.id}` ? '已复制' : '复制回答'" @click="copyAnswer(turn.answer, `turn-${turn.id}`)"><UiIcon :name="copiedAnswerId === `turn-${turn.id}` ? 'check' : 'copy'" /></button>
+                  <button v-if="turnPlan(`turn:${turn.id}`).mode === 'completed_summary' && turnHasCollapsibleProcess(turnPlan(`turn:${turn.id}`), turn.trace)"
+                    type="button" class="quiet turn-process-toggle" :aria-expanded="isTurnProcessExpanded(`turn:${turn.id}`)"
+                    @click="toggleCompletedTurnProcess(`turn:${turn.id}`, historyTurnIdsForPlan(`turn:${turn.id}`, turn.id))">
+                    <span>{{ isTurnProcessExpanded(`turn:${turn.id}`) ? '收起过程' : (turnPlan(`turn:${turn.id}`).absorbedKeys.length ? '查看完整过程' : '查看过程') }}</span>
+                    <span class="turn-process-chevron" aria-hidden="true"></span>
+                  </button>
+                </div>
+              </div>
+                </div>
               </div>
             </template><p v-else class="muted">此回合内容已不可用。</p>
           </article>
-          <article v-if="currentQuestion" :data-message-id="`current-${runId ?? 'pending'}`" class="conversation-turn">
+          <article v-if="currentQuestion" :data-message-id="`current-${runId ?? 'pending'}`" class="conversation-turn"
+            :data-turn-mode="turnPlan(currentTurnCollapseKey).mode" :data-process-expanded="isTurnProcessExpanded(currentTurnCollapseKey)">
             <p class="conversation-question">{{ currentQuestion }}</p>
             <p v-if="clarificationReply" class="conversation-question">本轮补充：{{ clarificationReply }}</p>
             <div class="conversation-answer">
@@ -3470,16 +3603,43 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
                 :steps="liveTrace.global.steps" :activities="liveTrace.global.activities" :planned-count="liveTrace.sections.length"
                 :citations="liveTrace.sections.length ? [] : (runTasks.length === 1 ? runTasks[0].citations || [] : citations).filter(citation => canPreviewCitation(citation, false) || isWebCitation(citation))"
                 :comparison="runComparison" :run-status="runStatus" :has-answer="timelineHasAnswer"
-                :reduce-motion="reduceMotion" @preview="previewVersion" />
+                :reduce-motion="reduceMotion" :process-collapsed="!isTurnProcessExpanded(currentTurnCollapseKey)"
+                @preview="previewVersion" />
               <template v-if="liveTrace.sections.length">
                 <template v-for="{ task, steps, activities } in liveTrace.sections" :key="`${messageContextKey}:${runId}:${task.task_id}`">
-                  <section v-if="task.stream.text.value.trim() || task.status !== 'completed' && (task.status !== 'pending' || steps.length || activities.length)"
-                    class="conversation-task-answer" :data-task-id="task.task_id">
-                    <h3>{{ task.title }}</h3>
+                  <div v-if="(task.stream.text.value.trim() || task.status !== 'completed' && (task.status !== 'pending' || steps.length || activities.length)) && summaryTaskIdForLive() !== null && task.task_id !== summaryTaskIdForLive()"
+                    class="turn-collapse-shell" :data-collapsed="!isTurnProcessExpanded(currentTurnCollapseKey)"
+                    :aria-hidden="!isTurnProcessExpanded(currentTurnCollapseKey)" :inert="!isTurnProcessExpanded(currentTurnCollapseKey) || undefined">
+                    <div class="turn-collapse-clip">
+                      <section class="conversation-task-answer" :data-task-id="task.task_id">
+                        <h3>{{ task.title }}</h3>
+                        <ConversationRunArtifacts :key="traceConnection" :steps="steps" :activities="activities" :comparison="null" :tasks="[task]"
+                          :citations="(task.citations || []).filter(citation => canPreviewCitation(citation, false) || isWebCitation(citation))"
+                          :run-status="task.status === 'running' ? runStatus : task.status" :has-answer="Boolean(task.stream.text.value.trim())"
+                          :reduce-motion="reduceMotion" :process-collapsed="!isTurnProcessExpanded(currentTurnCollapseKey)"
+                          @preview="previewVersion" />
+                        <LiveAnswerText v-if="task.stream.text.value.trim()" :stream="task.stream" :citations="numberedCitations(task.citations || [])"
+                          :historical="false" :active="running && task.status === 'running'"
+                          :context-key="`${messageContextKey}:${runId}:${task.task_id}${task.status === 'awaiting_input' ? ':partial' : ''}`"
+                          :reduce-motion="reduceMotion" @citation="citation => previewVersion(citation.version_id, citationLocator(citation))" />
+                        <small v-if="task.status === 'completed' && !task.citations?.length && task.answer !== '无法根据已授权证据确定。'"
+                          class="answer-uncited">{{ hasBusinessOnlyReceipt(activities, steps) ? '未引用文档' : '未引用资料' }}</small>
+                      </section>
+                    </div>
+                  </div>
+                  <section v-else-if="task.stream.text.value.trim() || task.status !== 'completed' && (task.status !== 'pending' || steps.length || activities.length)"
+                    class="conversation-task-answer" :class="{ 'is-summary-only': !isTurnProcessExpanded(currentTurnCollapseKey) }" :data-task-id="task.task_id">
+                    <div class="turn-collapse-shell" :data-collapsed="!isTurnProcessExpanded(currentTurnCollapseKey)"
+                      :aria-hidden="!isTurnProcessExpanded(currentTurnCollapseKey)" :inert="!isTurnProcessExpanded(currentTurnCollapseKey) || undefined">
+                      <div class="turn-collapse-clip">
+                        <h3>{{ task.title }}</h3>
+                      </div>
+                    </div>
                     <ConversationRunArtifacts :key="traceConnection" :steps="steps" :activities="activities" :comparison="null" :tasks="[task]"
                       :citations="(task.citations || []).filter(citation => canPreviewCitation(citation, false) || isWebCitation(citation))"
                       :run-status="task.status === 'running' ? runStatus : task.status" :has-answer="Boolean(task.stream.text.value.trim())"
-                      :reduce-motion="reduceMotion" @preview="previewVersion" />
+                      :reduce-motion="reduceMotion" :process-collapsed="!isTurnProcessExpanded(currentTurnCollapseKey)"
+                      @preview="previewVersion" />
                     <LiveAnswerText v-if="task.stream.text.value.trim()" :stream="task.stream" :citations="numberedCitations(task.citations || [])"
                       :historical="false" :active="running && task.status === 'running'"
                       :context-key="`${messageContextKey}:${runId}:${task.task_id}${task.status === 'awaiting_input' ? ':partial' : ''}`"
@@ -3491,7 +3651,15 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
               </template>
               <LiveAnswerText v-else-if="timelineHasAnswer" :stream="answerStream" :citations="numberedCitations(runTasks.length === 1 ? runTasks[0].citations || [] : citations)" :historical="false" :active="running" :context-key="`${messageContextKey}:${runId}${runTasks[0]?.status === 'awaiting_input' ? ':partial' : ''}`" :reduce-motion="reduceMotion" @citation="citation => previewVersion(citation.version_id, citationLocator(citation))" />
               <small v-if="!liveTrace.sections.length && runStatus === 'completed' && !citations.length && hasAnswer && answer !== '无法根据已授权证据确定。'" class="answer-uncited">{{ hasBusinessOnlyReceipt(runActivities, runSteps) ? '未引用文档' : '未引用资料' }}</small>
-              <button v-if="hasAnswer" type="button" class="quiet answer-copy" :class="{ 'copy-success': copiedAnswerId === 'current' }" :aria-label="copiedAnswerId === 'current' ? '已复制' : '复制回答'" :title="copiedAnswerId === 'current' ? '已复制' : '复制回答'" @click="copyAnswer(answer, 'current')"><UiIcon :name="copiedAnswerId === 'current' ? 'check' : 'copy'" /></button>
+              <div v-if="hasAnswer || (turnPlan(currentTurnCollapseKey).mode === 'completed_summary' && turnHasCollapsibleProcess(turnPlan(currentTurnCollapseKey), liveTrace))" class="answer-footer-actions">
+                <button v-if="hasAnswer" type="button" class="quiet answer-copy" :class="{ 'copy-success': copiedAnswerId === 'current' }" :aria-label="copiedAnswerId === 'current' ? '已复制' : '复制回答'" :title="copiedAnswerId === 'current' ? '已复制' : '复制回答'" @click="copyAnswer(answer, 'current')"><UiIcon :name="copiedAnswerId === 'current' ? 'check' : 'copy'" /></button>
+                <button v-if="turnPlan(currentTurnCollapseKey).mode === 'completed_summary' && turnHasCollapsibleProcess(turnPlan(currentTurnCollapseKey), liveTrace)"
+                  type="button" class="quiet turn-process-toggle" :aria-expanded="isTurnProcessExpanded(currentTurnCollapseKey)"
+                  @click="toggleCompletedTurnProcess(currentTurnCollapseKey, historyTurnIdsForPlan(currentTurnCollapseKey))">
+                  <span>{{ isTurnProcessExpanded(currentTurnCollapseKey) ? '收起过程' : (turnPlan(currentTurnCollapseKey).absorbedKeys.length ? '查看完整过程' : '查看过程') }}</span>
+                  <span class="turn-process-chevron" aria-hidden="true"></span>
+                </button>
+              </div>
             </div>
             <ConversationClarification v-if="runId && pendingClarification && runStatus === 'awaiting_input'"
               :owner-id="authenticatedUserId" :run-id="runId" :request="pendingClarification" :context-key="messageContextKey" :task-title="clarificationTaskTitle"
@@ -3691,7 +3859,9 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
 .conversation-task-overlay { position: absolute; inset: auto 24px calc(100% + 8px); max-height: min(50dvh, 24rem); overflow-y: auto; }
 @media (max-width: 720px) { .conversation-task-overlay { left: 0; right: 0; } }
 .conversation-task-answer + .conversation-task-answer { margin-top: 18px; }
-.conversation-task-answer > h3 { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; overflow-wrap: anywhere; margin: 0 0 6px; font-size: 12px; font-weight: 550; color: var(--muted); line-height: 1.5; }
+.conversation-task-answer.is-summary-only { margin-top: 0; }
+.conversation-task-answer > h3,
+.conversation-task-answer > .turn-collapse-shell > .turn-collapse-clip > h3 { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; overflow-wrap: anywhere; margin: 0 0 6px; font-size: 12px; font-weight: 550; color: var(--muted); line-height: 1.5; }
 .session-check { display: grid; place-items: center; min-height: 100svh; background: var(--mra-bg); color: var(--mra-text); font-size: 14px; }
 .session-check-inner { display: grid; justify-items: center; gap: 14px; color: var(--muted); font-size: 13px; letter-spacing: 0.04em; }
 .session-check-mark { width: 38px; height: 38px; color: var(--mra-brand); animation: mra-session-breathe 1.8s ease-in-out infinite; }

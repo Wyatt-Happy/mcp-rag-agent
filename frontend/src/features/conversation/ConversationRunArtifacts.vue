@@ -45,6 +45,7 @@ const props = withDefaults(defineProps<{
   initiallyExpanded?: boolean
   historical?: boolean
   reasoningDeferred?: boolean
+  processCollapsed?: boolean
 }>(), {
   tasks: () => [],
   activities: () => [],
@@ -53,6 +54,7 @@ const props = withDefaults(defineProps<{
   hasAnswer: false,
   reduceMotion: false,
   initiallyExpanded: false,
+  processCollapsed: false,
 })
 const emit = defineEmits<{ preview: [versionId: number, locator: Record<string, unknown>]; loadReasoning: [] }>()
 const stepsId = useId()
@@ -91,26 +93,22 @@ const singleCompleted = computed(() => {
 const planned = computed(() => (props.plannedCount ?? 0) > 1 && phase.value === 'completed'
   && props.steps.every(step => stepState(step) === 'completed' && !step.task_id)
   && props.activities.every(item => item.status === 'completed' && !item.task_id))
-// A section is part of a larger answer even when it contains only task 1.
-// Collapse only a complete standalone answer once the text is on screen.
-const compactAnswer = computed(() => singleCompleted.value && !sectionId.value && props.hasAnswer)
 const inlineInterleaved = computed(() =>
-  hasReports.value && !planned.value && !compactAnswer.value && !props.comparison
-  && (phase.value === 'running' || phase.value === 'completed')
+  hasReports.value && !planned.value && !props.comparison
 )
-const groupSteps = computed(() => hasReports.value && !compactAnswer.value && !planned.value)
-const displayedActivities = computed(() => {
-  if (!compactAnswer.value) return props.activities
-  const reports = props.activities.filter(item => item.kind === 'narration')
-  // Keep the most informative receipt at its original position, along with
-  // every tool event. The answer and replay payload are never rewritten.
-  const last = [...reports].reverse().find(item => item.role !== 'orchestrator') ?? reports.at(-1)
-  return props.activities.filter(item => item.kind !== 'narration' || item === last)
+const groupSteps = computed(() => hasReports.value)
+const interruptedBadge = computed(() => {
+  if (phase.value === 'paused') {
+    return { state: 'paused', text: props.runStatus === 'awaiting_input' ? '等待补充信息' : '已暂停，等待恢复' }
+  }
+  if (phase.value === 'cancelled') return { state: 'cancelled', text: '已中止，停在当前步骤' }
+  if (phase.value === 'failed') return { state: 'failed', text: '未完成，停在当前步骤' }
+  return null
 })
 const autoMode = computed(() => {
   if (!hasTrace.value) return 'empty'
   if (inlineInterleaved.value) return 'reports'
-  if (compactAnswer.value || planned.value) return 'summary'
+  if (singleCompleted.value || planned.value) return 'summary'
   if (hasReports.value) return 'reports'
   if (props.historical) return 'summary'
   if (phase.value === 'failed' || phase.value === 'cancelled') return 'interrupted'
@@ -188,7 +186,7 @@ type ActionGroupBlock = Extract<InterleavedActivityBlock, { kind: 'action_group'
 function isActionGroupOpen(block: ActionGroupBlock) {
   const explicit = openActionGroups.value[block.id]
   if (explicit !== undefined) return explicit
-  if (block.hasActive || block.hasFailure || phase.value === 'running') return true
+  if (block.hasActive || block.hasFailure || phase.value !== 'completed') return true
   return !hasReports.value
 }
 function toggleActionGroup(block: ActionGroupBlock) {
@@ -334,7 +332,7 @@ const title = computed(() => {
 const phaseMarks = { running: '', completed: '✓', paused: 'Ⅱ', failed: '!', cancelled: '–' }
 
 const sections = computed(() => {
-  const trace = partitionTurnArtifacts(props.tasks, props.steps, displayedActivities.value)
+  const trace = partitionTurnArtifacts(props.tasks, props.steps, props.activities)
   return [
     { task: null, ...trace.global },
     ...trace.sections,
@@ -424,7 +422,11 @@ const classificationLabels: Record<ComparisonClassification, string> = {
 </script>
 
 <template>
-  <section v-if="hasTrace || comparison || evidenceSources.length" class="run-artifacts" aria-label="任务轨迹与资料比较">
+  <section v-if="hasTrace || comparison || evidenceSources.length" class="run-artifacts" :data-process-collapsed="Boolean(props.processCollapsed)" aria-label="任务轨迹与资料比较">
+    <div v-if="hasTrace || evidenceSources.length" class="run-artifacts-process-shell"
+      :data-collapsed="Boolean(props.processCollapsed)" :aria-hidden="Boolean(props.processCollapsed)"
+      :inert="Boolean(props.processCollapsed) || undefined">
+      <div class="run-artifacts-process-clip">
     <div v-if="hasTrace" class="execution-timeline" :data-state="phase" :data-interleaved="hasReports" :data-inline-stream="inlineInterleaved" :data-reduce-motion="reduceMotion">
       <button v-if="!inlineInterleaved" type="button" class="timeline-header" :aria-expanded="stepsExpanded" :aria-controls="stepsId"
         @click="toggleTimeline">
@@ -616,6 +618,10 @@ const classificationLabels: Record<ComparisonClassification, string> = {
             </div>
           </div>
           <p v-if="totalReasoningMs > 0 && !singleCompleted" class="timeline-reasoning-duration">思考用时 {{ seconds(totalReasoningMs) }}</p>
+          <p v-if="inlineInterleaved && interruptedBadge" class="stream-interrupted-badge" :data-state="interruptedBadge.state" role="status">
+            <span class="stream-interrupted-dot" aria-hidden="true"></span>
+            <span>{{ interruptedBadge.text }}</span>
+          </p>
         </div>
       </div>
     </div>
@@ -636,6 +642,8 @@ const classificationLabels: Record<ComparisonClassification, string> = {
       <button v-if="hiddenEvidenceCount > 0" type="button" class="stream-evidence-more" @click="showAllEvidence = true">
         再显示 {{ hiddenEvidenceCount }} 份已核验来源 ⌄
       </button>
+    </div>
+      </div>
     </div>
 
     <section v-if="comparison" class="comparison-result" aria-label="资料比较结果">
@@ -673,6 +681,23 @@ const classificationLabels: Record<ComparisonClassification, string> = {
 
 <style scoped>
 .run-artifacts { align-self: stretch; min-width: 0; max-width: 100%; color: inherit; }
+.run-artifacts-process-shell {
+  display: grid;
+  grid-template-rows: 1fr;
+  opacity: 1;
+  width: 100%;
+  min-width: 0;
+  transition: grid-template-rows 260ms cubic-bezier(0.25, 0.1, 0.25, 1), opacity 200ms ease-out;
+}
+.run-artifacts-process-shell[data-collapsed="true"] {
+  grid-template-rows: 0fr;
+  opacity: 0;
+  margin: 0 !important;
+  padding: 0 !important;
+  pointer-events: none;
+}
+.run-artifacts-process-clip { min-height: 0; overflow: hidden; }
+.run-artifacts[data-process-collapsed="true"] > .run-artifacts-process-shell + .comparison-result { margin-top: 0; }
 .comparison-result { margin-top: 1rem; }
 .comparison-result h3, .comparison-row h4, .comparison-source h5 { margin: 0 0 .5rem; }
 .comparison-notice, .comparison-classification { color: var(--mra-muted); font-size: .9rem; }
@@ -686,5 +711,9 @@ const classificationLabels: Record<ComparisonClassification, string> = {
 .comparison-source button { padding: .4rem .6rem; border: 0; border-radius: .4rem; background: var(--mra-surface); color: var(--mra-text); cursor: pointer; }
 .comparison-note { white-space: pre-wrap; }
 @media (max-width: 640px) { .comparison-sides { grid-template-columns: 1fr; } }
+@media (prefers-reduced-motion: reduce) {
+  .run-artifacts-process-shell { transition: none !important; }
+}
+:root[data-mra-reduced-motion="true"] .run-artifacts-process-shell { transition: none !important; }
 </style>
 <style scoped src="./conversationTimeline.css"></style>

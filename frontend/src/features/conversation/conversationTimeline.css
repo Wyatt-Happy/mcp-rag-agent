@@ -127,6 +127,30 @@
   font-size: 11.5px;
   opacity: .85;
 }
+.stream-interrupted-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 0 2px;
+  padding: 2px 0;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.45;
+}
+.stream-interrupted-dot {
+  width: 6px;
+  height: 6px;
+  flex: 0 0 6px;
+  border-radius: 50%;
+  background: var(--amber);
+}
+.stream-interrupted-badge[data-state="failed"] .stream-interrupted-dot {
+  background: var(--red);
+}
+.stream-interrupted-badge[data-state="paused"] .stream-interrupted-dot {
+  background: var(--amber);
+}
 
 .timeline-chevron,
 .timeline-task-chevron {
@@ -281,7 +305,6 @@
 .execution-timeline[data-interleaved="true"] .stream-narrator {
   margin: 6px 0 4px;
   padding: 0 2px;
-  overflow-wrap: anywhere;
   color: color-mix(in srgb, var(--text) 76%, var(--muted));
   font-size: 13.5px;
   line-height: 1.7;
@@ -391,9 +414,8 @@
 
 .stream-action-group-summary {
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .stream-action-group[data-state="started"] .stream-action-group-summary,
 .stream-step-group[data-state="started"] .stream-action-group-summary {

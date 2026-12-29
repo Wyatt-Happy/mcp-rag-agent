@@ -97,7 +97,7 @@ def review_due(tasks: list[Task], completed: set[int], current: Task, *, has_cit
 
 def review_prompt(original: str, tasks: Sequence[Task], results: Mapping[int, Task],
                   excerpts: Mapping[int, Sequence[str]], *, final: bool,
-                  allow_lookup: bool) -> tuple[str, Task]:
+                  allow_lookup: bool, summary_pending: bool = False) -> tuple[str, Task]:
     """The host supplies only re-authorized original excerpts, never tool payloads or thoughts."""
     data = []
     for t in tasks:
@@ -120,7 +120,7 @@ def review_prompt(original: str, tasks: Sequence[Task], results: Mapping[int, Ta
     actions = ['complete', 'unresolved']
     if allow_lookup:
         actions.append('lookup' if final else 'refine')
-    if final and excerpts:
+    if final and excerpts and len(tasks) > 1:
         actions.append('combine')
     fields = {'action': {'type': 'string', 'enum': actions}, 'target': {'type': 'integer'},
               'source': {'type': 'integer'}, 'goal': {'type': 'string'}, 'quote': {'type': 'string'}}
@@ -143,7 +143,9 @@ def review_prompt(original: str, tasks: Sequence[Task], results: Mapping[int, Ta
             '无权、故障、需用户提供条件或已无可查线索用unresolved。若全部要求已满足用complete。'
             '这两种情况的goal和quote都留空，source和target都填0。'
             '有未答要求时，goal逐字摘出其中一项未满足的原话，只能用原问题中的连续文字。')
-        if excerpts:
+        if len(tasks) > 1 or summary_pending:
+            instruction += '系统会在补查结束后统一回答原问题，尚未输出最终答复或整理格式本身不算缺少资料。'
+        if 'combine' in actions:
             instruction += '若只需归纳已核验的原文，用combine，source填来源任务号，target可填另一来源号。'
         if allow_lookup:
             instruction += (
@@ -285,7 +287,7 @@ def next_step(reply: str, original: str, tasks: Sequence[Task], completed: set[i
     new: Task = {'task_id': len(tasks) + 1, 'title': goal[:80], 'question': goal, 'status': 'pending',
                  'intent': INTENT_RETRIEVE, 'reviewed_span': goal, 'original_span': goal, 'context_digest': ''}
     if action == 'combine':
-        if (quote or not source or target == source or target and not excerpts.get(target)):
+        if (len(tasks) < 2 or quote or not source or target == source or target and not excerpts.get(target)):
             return invalid
         ids = sorted({source, target} - {0})
         if any(not _lookup(tasks[n - 1]) for n in ids):

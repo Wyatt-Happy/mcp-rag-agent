@@ -553,6 +553,15 @@ def _consumed_receipt(run, row):
     return deepcopy(row.receipt)
 
 
+def summary_supplements(run, numbers):
+    """Recheck each consumed answer before presenting it to the closing generation."""
+    result = {}
+    for row in run.clarification_request.filter(state='answered', task_id__in=numbers):
+        _consumed_receipt(run, row)
+        result[row.task_id] = row.answer_payload['text']
+    return result
+
+
 def clarification_reply(run, *, hidden_tasks=()):
     """The associated user message, read only after the caller's history/run guard."""
     if None in hidden_tasks:

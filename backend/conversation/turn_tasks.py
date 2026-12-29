@@ -98,6 +98,50 @@ def task_snapshot(run, *, through=None):
     return [tasks[key] for key in sorted(tasks)]
 
 
+def final_delivery(tasks):
+    """Only a visible, completed host summary can replace the step-by-step answer."""
+    if (len(tasks) > 1 and tasks[-1].get('final_summary') is True and tasks[-1].get('status') == 'completed'
+            and (tasks[-1].get('answer') or '').strip()):
+        return tasks[-1]
+    return None
+
+
+def answer_citations(citations, tasks):
+    """A folded answer has one numbering space. Keep the per-step ledger for replay."""
+    final = final_delivery(tasks)
+    if not final:
+        return citations
+    return [c if c.get('source_available') is False else {**c, 'task_id': final['task_id']}
+            for c in final['citations']]
+
+
+def continuation_links(runs):
+    """Batch visible turns, including links to an earlier page of the same conversation."""
+    from .models import ConversationRun, StreamEvent
+
+    visible = {run.pk: run for run in runs if run.task_kind == 'qa'
+               and run.scope_mode == 'auto' and not run.content_retired_at}
+    contexts = {}
+    events = StreamEvent.objects.filter(run_id__in=visible, event_type='conversation_context')
+    for pk, sequence, payload in events.order_by('sequence').values_list('run_id', 'sequence', 'payload'):
+        if sequence <= visible[pk].last_event_sequence:
+            contexts[pk] = payload
+    candidates = {}
+    for pk, context in contexts.items():
+        if (isinstance(context, dict) and context.get('action') == 'continue_previous'
+                and type(anchor := context.get('anchor_run_id')) is int and 0 < anchor < pk):
+            candidates[pk] = anchor
+    anchors = dict(ConversationRun.objects.filter(pk__in=candidates.values(), content_retired_at__isnull=True,
+                   conversation_id__in={run.conversation_id for run in visible.values()},
+                   conversation__deleted_at__isnull=True).values_list('pk', 'conversation_id'))
+    return {pk: {'anchor_run_id': anchor} for pk, anchor in candidates.items()
+            if anchors.get(anchor) == visible[pk].conversation_id}
+
+
+def continuation_link(run):
+    return continuation_links([run]).get(run.pk, {})
+
+
 def fail_running(run):
     """Caller holds the run lock; cancellation never checks unfinished work off."""
     from .models import StreamEvent

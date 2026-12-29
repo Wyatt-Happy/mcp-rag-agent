@@ -2,6 +2,7 @@ export type TurnTask = {
   task_id: number; title: string; question: string; intent: 'retrieve' | 'reuse' | 'direct' | 'web'
   status: 'pending' | 'running' | 'awaiting_input' | 'completed' | 'failed'
   message_id?: number; answer?: string; citations?: Record<string, unknown>[]
+  final_summary?: boolean
   restart?: true
 }
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value)
@@ -15,6 +16,7 @@ export function validTurnTask(value: unknown): value is TurnTask {
     || typeof value.question !== 'string' || !value.question.trim() || value.question.length > 8000
     || !['retrieve', 'reuse', 'direct', 'web'].includes(String(value.intent))
     || !['pending', 'running', 'awaiting_input', 'completed', 'failed'].includes(String(value.status))
+    || 'final_summary' in value && typeof value.final_summary !== 'boolean'
     || 'restart' in value && (value.restart !== true || value.status !== 'running')) return false
   const completed = value.status === 'completed'
   const hasAnswer = typeof value.answer === 'string'

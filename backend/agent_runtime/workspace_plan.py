@@ -44,7 +44,7 @@ def staged_prompt(question: str, memory: Sequence[Turn], *, web: bool, previous_
         ('每项含title、question、intent。question只写本项交付和必要数据，保留版本、时间、单位和否定。'
         '多项时original_span逐字摘本项原话。独立求证不填depends_on，'
         '只有必须使用前面结果才能得出的比较、判断或汇总才填depends_on（所需前项序号，从1起）。'
-        '没有后续结论要求，不加总结。需要顺着新线索继续调查时填review_coverage=true。'),
+        '多项完成后系统会统一答复原问题，无需额外安排例行总结。需要顺着新线索继续调查时填review_coverage=true。'),
         ('用户给足数据、常识或创作用direct。核对内部资料、规范或文件用retrieve。'
         '逐份列举或介绍文件库用一项inventory，不索要清单、抽样或分拆。'
         '只有用文档原文数据做数值运算才标calculation=true。'
@@ -302,11 +302,15 @@ def fallback_plan(question: str, *, structured: bool = False) -> list[Task]:
 
 
 def public_task(task: Task) -> Task:
-    return {key: value for key, value in task.items()
-            if key not in {'kind', 'depends_on', 'clarification', 'public_query', 'web', 'business', 'original_span',
-                           'document_version_ids', 'context', 'context_digest', 'resume_action', 'calculation',
-                           'inventory', 'public_alternative', 'followup_of', 'query_hint', 'reviewed_span',
-                           'original_scope', 'review_coverage'}}
+    result = {key: value for key, value in task.items()
+              if key not in {'kind', 'depends_on', 'clarification', 'public_query', 'web', 'business', 'original_span',
+                             'document_version_ids', 'context', 'context_digest', 'resume_action', 'calculation',
+                             'inventory', 'public_alternative', 'followup_of', 'query_hint', 'reviewed_span',
+                             'original_scope', 'review_coverage', 'delivery_status', 'supplement_action',
+                             'web_body_refs'}}
+    if task.get('kind') == 'final':
+        result['final_summary'] = True
+    return result
 
 
 def document_calculation(task: Task) -> bool:

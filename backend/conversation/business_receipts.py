@@ -6,7 +6,7 @@ import re
 from django.core.signing import BadSignature, Signer
 from documents.read_binding import bind_read_service
 
-from .turn_tasks import MAX_TASKS, dialogue_enabled
+from .turn_tasks import MAX_TASKS, dialogue_enabled, final_delivery
 
 
 BUSINESS_RECEIPT_EVENT = 'business_receipt'
@@ -165,6 +165,8 @@ def business_content_projection(answer, citations, tasks, denied):
     if not denied:
         return answer, citations, tasks
     tasks = business_tasks_projection(tasks, denied)
+    if final := final_delivery(tasks):
+        return final['answer'], [{**c, 'task_id': final['task_id']} for c in final['citations']], tasks
     answer = '\n\n'.join(item['answer'] for item in tasks if item.get('answer'))
     citations = [item for item in citations if isinstance(item, dict)
                  and not business_task_hidden(denied, item.get('task_id'))]
@@ -249,8 +251,15 @@ def business_event_payload(user, run, event):
     if not isinstance(payload, dict):
         return None
     if kind == 'completed':
+        # The wire payload of a closed turn has just the final references.
+        # When permission is lost, reconstruct only the still visible steps.
+        tasks = payload.get('tasks', [])
+        sources = payload.get('citations', [])
+        if tasks and tasks[-1].get('final_summary'):
+            sources = [{**citation, 'task_id': task['task_id']} for task in tasks
+                       for citation in task.get('citations', [])]
         answer, citations, tasks = business_content_projection(
-            payload.get('answer', ''), payload.get('citations', []), payload.get('tasks', []), denied)
+            payload.get('answer', ''), sources, tasks, denied)
         return {**payload, 'answer': answer, 'citations': citations,
                 **({'tasks': tasks} if 'tasks' in payload else {})}
     if kind == 'task':

@@ -26,13 +26,15 @@ from .business_receipts import (
     business_event_payload, business_hidden_tasks,
 )
 from .run_artifacts import REVOKED_CODES, active_stream_prefix, build_run_artifacts_map, empty_artifacts
-from .turn_tasks import task_snapshot
+from .turn_tasks import answer_citations, continuation_link, task_snapshot
 from .services import (
     RunConflict,
     cancel_revoked_stream,
     cancel_run,
     create_run,
     execute_run_stream,
+    pending_stop_event,
+    pending_stop_run,
     require_recovery_sources,
     run_events,
     run_status,
@@ -156,6 +158,7 @@ def stream_answer(request):
         return JsonResponse({'detail': 'Invalid event cursor'}, status=400)
     run_id = request.GET.get('run_id')
     client = getattr(request, 'model_client', None)
+    stop_only = False
     if run_id is None:
         return JsonResponse({'detail': 'run_id is required; create runs with POST'}, status=400)
     try:
@@ -168,7 +171,13 @@ def stream_answer(request):
         grace = settings.MCP_RAG_QA_RECONNECT_GRACE_SECONDS if initial_run.task_kind == 'qa' else 0
         if initial_run.status == 'running' and (grace or not stream_active(initial_run)):
             require_recovery_sources(request.user, initial_run)
-    except (PermissionError, ValueError):
+    except PermissionError:
+        # A stop before retrieval completed has no replayable content. Keep
+        # stream authorization strict and deliver only the checked receipt.
+        if pending_stop_run(request.user, run_id) is None:
+            return JsonResponse({'detail': 'Run not found'}, status=404)
+        stop_only = True
+    except ValueError:
         return JsonResponse({'detail': 'Run not found'}, status=404)
 
     disconnected = Event()
@@ -176,6 +185,11 @@ def stream_answer(request):
     def events():
         cursor = after
         outage = False
+        if stop_only:
+            stopped = pending_stop_event(request.user, run_id)
+            if stopped is not None and stopped.sequence > cursor:
+                yield _event_block(stopped)
+            return
 
         def render(event):
             nonlocal cursor
@@ -190,6 +204,10 @@ def stream_answer(request):
                        else business_event_payload(request.user, current, event))
             if event.event_type == 'cancelled' and current.error_code in REVOKED_CODES:
                 payload = {'reason': 'access_revoked'}
+            elif (event.event_type in {'cancelled', 'error'} and isinstance(payload, dict)
+                  and current.error_code not in REVOKED_CODES):
+                # A retry may itself be interrupted before reaching 'complete'.
+                payload = {**payload, **continuation_link(current)}
             block = _event_block(event, payload) if payload is not None else None
             cursor = event.sequence
             return block
@@ -223,7 +241,7 @@ def stream_answer(request):
                                     block = render(event)
                                 except PermissionError:
                                     if event.event_type in {'cancelled', 'error'}:
-                                        yield _event_block(type(event)(
+                                        yield _event_block(pending_stop_event(request.user, run_id) or type(event)(
                                             sequence=event.sequence, event_type='cancelled',
                                             payload={'reason': 'access_revoked'}))
                                     return
@@ -236,6 +254,9 @@ def stream_answer(request):
                 # A second request may have claimed the lease. Follow its events.
                 pass
             except PermissionError:
+                stopped = pending_stop_event(request.user, run_id)
+                if stopped is not None and stopped.sequence > cursor:
+                    yield _event_block(stopped)
                 return
             except OperationalError as error:
                 # Keep the same cursor until storage is available again.
@@ -318,6 +339,24 @@ def run_status_endpoint(request, pk):
         if run.status == 'running' and not active:
             require_recovery_sources(request.user, run)
     except PermissionError:
+        stopped = pending_stop_run(request.user, int(pk))
+        if stopped is not None:
+            # A status poll can race the stop notification. Only show the
+            # public step markers, never replay task input or generated text.
+            artifacts = empty_artifacts(include_activities=_include_activities(request))
+            markers = build_run_artifacts_map(request.user, [stopped]).get(stopped.pk, {})
+            artifacts['steps'] = [{k: v for k, v in step.items()
+                                   if k in {'step_id', 'task_id', 'elapsed_ms', 'status', 'result'}}
+                                  for step in markers.get('steps', [])]
+            response = JsonResponse({
+                'id': stopped.pk, 'status': 'cancelled', 'error_code': 'cancelled',
+                'last_event_sequence': stopped.last_event_sequence, **continuation_link(stopped),
+                'answer': '', 'citations': [], 'tasks': [], 'artifacts': artifacts,
+                'pending_clarification': None, 'clarification_reply': None,
+                'stream_prefix': None, 'stream_active': False,
+            })
+            response['Cache-Control'] = 'private, no-store'
+            return response
         if conversation_asset_guards_enabled():
             try:
                 response = JsonResponse(run_control_status(request.user, int(pk)))
@@ -337,7 +376,8 @@ def run_status_endpoint(request, pk):
     artifacts = business_artifacts_projection(artifacts, denied)
     response = JsonResponse({
         'id': run.pk, 'status': run.status, 'answer': answer,
-        'citations': citations, 'error_code': run.error_code,
+        'citations': answer_citations(citations, tasks), 'error_code': run.error_code,
+        **continuation_link(run),
         'last_event_sequence': run.last_event_sequence,
         'pending_clarification': business_clarification_projection(pending, denied),
         'clarification_reply': clarification_reply(run, hidden_tasks=denied),
@@ -412,7 +452,8 @@ def run_cancel_endpoint(request, pk):
         return JsonResponse({'detail': 'Run not found'}, status=404)
     except ValueError as error:
         return JsonResponse({'detail': str(error)}, status=409)
-    return JsonResponse({'id': run.pk, 'status': run.status})
+    link = continuation_link(run) if run.error_code not in REVOKED_CODES else {}
+    return JsonResponse({'id': run.pk, 'status': run.status, **link})
 
 
 @require_GET

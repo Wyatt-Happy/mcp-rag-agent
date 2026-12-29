@@ -303,6 +303,14 @@ function assertInline(view) {
   assert.ok(findClass(view, 'stream-narrator'))
 }
 
+function assertProcessCollapsed(view, collapsed) {
+  const shell = findClass(view, 'run-artifacts-process-shell')
+  assert.equal(findClass(view, 'run-artifacts').props['data-process-collapsed'], collapsed)
+  assert.equal(shell.props['data-collapsed'], collapsed)
+  assert.equal(shell.props['aria-hidden'], collapsed)
+  assert.equal(Boolean(shell.props.inert), collapsed)
+}
+
 function assertGroup(view, expanded, name = 'stream-action-group') {
   const nodes = vnodeNodes(findClass(view, name))
   const button = nodes.find(node => elementHasClass(node, 'stream-action-group-toggle'))
@@ -408,15 +416,23 @@ test('each task title appears separately from the report and model details stay 
 test('successful single answers fold narration and retain tool activity, incomplete ones stay open', async t => {
   const receipt = businessToolToActivity({ task_id: 1, tool: 'assets.lookup', status: 'ok' }, 2)
   const view = await mount(t, { historical: true, runStatus: 'completed', hasAnswer: true, reduceMotion: true,
+    processCollapsed: true,
     activities: [report(1, { task_id: 1 }), receipt, report(3, { task_id: 1, role: 'verify' }),
       report(4, { task_id: 1 })] })
-  assertExpanded(view, false)
+  assertProcessCollapsed(view, true)
   assert.match(view.text(), /已完成 · 1 项/)
+  // The turn now owns the fold. Reopening must recover all reports, in order.
+  view.props.processCollapsed = false
+  await nextTick()
+  assertProcessCollapsed(view, false)
+  assertInline(view)
+  assertGroup(view, false)
   assert.match(view.text(), /assets\.lookup.*阶段-3/s)
-  assert.doesNotMatch(view.text(), /阶段-[14]/)
+  assert.match(view.text(), /阶段-1.*assets\.lookup.*阶段-3.*阶段-4/s)
   view.props.hasAnswer = false
   await nextTick()
   assertInline(view)
+  assertProcessCollapsed(view, false)
   assert.match(view.text(), /阶段-1.*assets\.lookup.*阶段-3.*阶段-4/s)
   view.props.hasAnswer = true
   view.props.steps = [{ ...finished('web_search', 12, 1), result: 'failed' }]
@@ -425,18 +441,24 @@ test('successful single answers fold narration and retain tool activity, incompl
   assertGroup(view, true, 'stream-step-group')
   assert.match(view.text(), /未取得网页结果/)
   view.props.steps = [{ ...finished('web_search', 12, 1), result: 'ok' }]
+  view.props.processCollapsed = true
   await nextTick()
-  assertExpanded(view, false)
+  assertProcessCollapsed(view, true)
   // A completed section inside a longer answer still needs its own reports.
   view.props.tasks = [{ task_id: 1, title: '第一项', status: 'completed' }]
+  view.props.processCollapsed = false
   await nextTick()
   assertInline(view)
+  assertProcessCollapsed(view, false)
   view.props.tasks = []
+  view.props.processCollapsed = true
   await nextTick()
-  assertExpanded(view, false)
+  assertProcessCollapsed(view, true)
   view.props.activities.push(report(5, { task_id: 1, status: 'degraded' }))
+  view.props.processCollapsed = false
   await nextTick()
   assertInline(view)
+  assertProcessCollapsed(view, false)
   assert.match(view.text(), /阶段-1.*阶段-5/s)
 })
 
@@ -451,20 +473,29 @@ test('a late report cancels the ordinary handoff timer and stays visible on repl
   assertInline(view)
   assert.equal(findClass(view, 'stream-activities').props['aria-live'], 'polite')
   assertGroup(view, true, 'stream-step-group')
-  view.props.runStatus = 'disconnected'
-  await nextTick()
-  assertExpanded(view, true)
-  assert.equal(vnodeText(findClass(view, 'timeline-title')), '等待恢复问答')
-  view.props.runStatus = 'failed'
-  await nextTick()
-  assertExpanded(view, true)
-  assert.equal(vnodeText(findClass(view, 'timeline-title')), '问答未完成')
+  for (const [status, phase, label] of [
+    ['disconnected', 'paused', '已暂停，等待恢复'],
+    ['awaiting_input', 'paused', '等待补充信息'],
+    ['cancelled', 'cancelled', '已中止，停在当前步骤'],
+    ['failed', 'failed', '未完成，停在当前步骤'],
+  ]) {
+    view.props.runStatus = status
+    await nextTick()
+    assertInline(view)
+    assertProcessCollapsed(view, false)
+    const badge = findClass(view, 'stream-interrupted-badge')
+    assert.equal(badge.props.role, 'status')
+    assert.equal(badge.props['data-state'], phase)
+    assert.equal(vnodeText(badge).trim(), label)
+    assert.equal(vnodeText(findClass(view, 'stream-narrator')), '阶段-7')
+  }
   view.props.runStatus = 'completed'
   view.props.historical = true
   view.props.reduceMotion = true
   view.props.steps = [finished('answer_generation', 1000)]
   await nextTick()
   assertInline(view)
+  assert.equal(findClass(view, 'stream-interrupted-badge'), undefined)
   assert.equal(findClass(view, 'stream-activities').props['aria-live'], 'off')
   assert.equal(vnodeText(findClass(view, 'stream-narrator')), '阶段-7')
   assertGroup(view, false, 'stream-step-group')

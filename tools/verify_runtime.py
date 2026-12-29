@@ -21,7 +21,7 @@ ENTRYPOINTS = {
 HOST_CALLS = {
     "workspace_plan": ("plan_schema", "plan_prompt", "choose_structured_plan", "parse_plan"),
     "workspace_graph": ("run_understanding_graph", "run_task_graph", "missing_versions"),
-    "workspace_turn": ("enrich_prompt",),
+    "workspace_turn": ("enrich_prompt", "final_goal", "reserve_summary", "summary_inputs"),
     "workspace_delivery": ("stage_inputs", "review_prompt", "next_step"),
     "workspace_stream": ("continuation_prompt",),
     "workspace_answer": ("intent_prompt", "parse_intent", "mixed_answer_prompt", "claims_for",

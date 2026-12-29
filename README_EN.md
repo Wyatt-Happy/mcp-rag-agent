@@ -31,7 +31,7 @@
 
 **MCP RAG Agent** brings document search, streamed answers and an interactive knowledge graph into one workspace. Start with a browser demo or run the full stack on one machine. You create the administrator, choose the models and control which files each user can search.
 
-**[New on main · Follow each task and check pages and PDFs](#whats-new)** · [Stable release v0.5.2](https://github.com/Wyatt-Happy/mcp-rag-agent/releases/tag/v0.5.2) · [128 GB deployment](docs/DEPLOY_128GB_EN.md)
+**[New on main · One answer across tasks and a clearer way to resume](#whats-new)** · [Stable release v0.5.2](https://github.com/Wyatt-Happy/mcp-rag-agent/releases/tag/v0.5.2) · [128 GB deployment](docs/DEPLOY_128GB_EN.md)
 
 <a id="preview"></a>
 
@@ -126,15 +126,19 @@ The green **当前启用** (active) badge in the saved embedding models list ide
 
 <a id="whats-new"></a>
 
-## On main · Follow each task and check the sources
+## On main · Read the answer first, then explore the steps
 
-### See what each step found
+### One answer for a multi-step question
 
-> Find the tomato variety in the spring plan, then use the growing guide to work out the latest sowing date.
+> Find the tomato variety in the spring plan. If we want to transplant on May 1, what's the latest date we can sow according to the growing guide?
 
-Progress updates appear alongside the task they describe. While the workspace looks up the variety, consecutive searches share one row. Expand it to see the outcome and duration of each call. The seedling period has its own updates and tool calls, so you can follow how the workspace arrived at the sowing date.
+The workspace looks up the variety and seedling period, checks the results against your question and follows up on gaps. You get one answer explaining how the sources support the sowing date. If the guide only mentions germination time, the answer explains what's still missing. Ask just “Which variety did we choose?” and the single step finishes without an extra model call to summarize it.
 
-For a single task, progress folds into one row once the answer is on screen and the task has finished successfully. Requests for clarification, lost connections and failed steps stay visible. Reopen a conversation to review each task. The workspace loads any deferred details when you expand a group.
+**Check the sources with “查看过程” (View steps).** Each step keeps its own progress updates, answer and citations. Expand a group of consecutive tool calls to see the outcome and duration of each call. A `[1]` in the final answer and a `[1]` in an earlier step can point to different sources. When you reopen a conversation, deferred details load as you expand the steps.
+
+**Pick up an interrupted question.** If you lose the connection after the variety lookup, try “Continue working out the sowing date” in the same conversation. Once the follow-up succeeds, “查看完整过程” (View all steps) shows both parts together. Your questions and clarifications stay visible. Unrelated turns keep their own history.
+
+The workspace shows where a task paused, failed or needs your input. If an older or incomplete turn has no visible final answer, you can still read the individual results you have permission to see. Stopping before retrieval finds any sources also leaves a visible cancellation status.
 
 ### Read public pages and PDFs and check a previous answer
 

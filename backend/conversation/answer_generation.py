@@ -179,10 +179,11 @@ def calculation_sources(chunks, record):
     return excerpts
 
 
-def cited_prompt(question, chunks, memory=(), web=(), *, record=None, citations=(), allow_uncited=False):
+def cited_prompt(question, chunks, memory=(), web=(), *, record=None, citations=(), allow_uncited=False,
+                 final_summary=False):
     evidence = _numbered_evidence(chunks, web, record=record, citations=citations, question=question)
     return answers.cited_prompt(question, evidence, memory, web=bool(web), record=bool(record),
-                                allow_uncited=allow_uncited, assistant=_ASSISTANT)
+                                allow_uncited=allow_uncited, assistant=_ASSISTANT, final_summary=final_summary)
 
 
 def direct_prompt(question, memory=(), *, allow_general=False):

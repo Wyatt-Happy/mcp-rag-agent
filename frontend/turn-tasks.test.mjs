@@ -6,7 +6,9 @@ import { stripTypeScriptTypes } from 'node:module'
 import { compileScript, compileTemplate, parse } from '@vue/compiler-sfc'
 import * as Vue from 'vue'
 import { applyTurnTask, validTaskId, validTurnTask, validTurnTasks } from './src/features/conversation/turnTasks.ts'
-import { isConversationClarification } from './src/features/conversation/conversationArtifacts.ts'
+import {
+  computeConversationCollapsePlan, isConversationClarification, resolveSummarySectionTaskId,
+} from './src/features/conversation/conversationArtifacts.ts'
 
 test('a newly discovered fifth task must follow the existing contiguous plan', () => {
   const pending = id => ({ task_id: id, title: 'Tray ' + id, question: 'Check tray ' + id,
@@ -108,6 +110,47 @@ async function fixture(t) {
 const task = (task_id, status = 'pending', extra = {}) => ({ task_id, title: `任务 ${task_id}`, question: `问题 ${task_id}`, intent: 'retrieve', status, ...extra })
 const citation = version_id => ({ version_id, source_chunk_id: `chunk:${version_id}`, locator: { page: version_id, preview_binding: { artifact_id: version_id + 100, generation: 2, knowledge_base_id: 1, source_sha256: 'a'.repeat(64) } } })
 const componentNode = (view, name) => nodes(view.tree()).find(node => node.type?.__reviewStub === name)
+
+test('only a completed, visible last task with the server marker can replace the individual replies', () => {
+  const first = task(1, 'completed', { message_id: 901, answer: 'First result', citations: [] })
+  const last = task(2, 'completed', { message_id: 902, title: 'Summary', answer: 'Both results', citations: [] })
+  const summary = { ...last, final_summary: true }
+  const resolve = (...tasks) => resolveSummarySectionTaskId(tasks.map(task => ({ task })))
+  assert.equal(validTurnTasks([first, summary]), true)
+  assert.equal(resolve(first, summary), 2)
+  assert.equal(resolve({ ...first, final_summary: true }), null)
+  assert.equal(resolve({ ...first, final_summary: true }, last), null)
+  for (const change of [{ final_summary: false }, { answer: '  ' }, { status: 'failed' }, { status: 'running' }]) {
+    assert.equal(resolve(first, { ...summary, ...change }), null)
+  }
+  for (const final_summary of [1, 'true', null]) {
+    assert.equal(validTurnTask({ ...last, final_summary }), false)
+    assert.equal(resolve(first, { ...last, final_summary }), null)
+  }
+})
+
+test('continuation chains follow explicit earlier anchors and never absorb unrelated or unavailable runs', () => {
+  const original = { key: 'original', runId: 1, status: 'cancelled' }
+  const other = { key: 'other', runId: 2, status: 'failed' }
+  const retry = { key: 'retry', runId: 3, anchorRunId: 1, status: 'disconnected' }
+  const end = { key: 'end', runId: 4, anchorRunId: 3, status: 'completed', hasFinalAnswer: true }
+  for (const anchorRunId of [1, 3]) {
+    const plan = computeConversationCollapsePlan([original, other, retry, { ...end, anchorRunId }])
+    assert.deepEqual(plan.end.absorbedKeys, ['original', 'retry'])
+    assert.equal(plan.original.absorbedByKey, 'end')
+    assert.equal(plan.retry.mode, 'absorbed_interrupted')
+    assert.equal(plan.other.mode, 'interrupted_steps')
+  }
+  for (const change of [{ anchorRunId: null }, { anchorRunId: '3' }, { anchorRunId: 4 }, { anchorRunId: 5 },
+    { status: 'failed' }, { status: 'awaiting_input' }, { hasFinalAnswer: false }, { answerVisible: false }]) {
+    const plan = computeConversationCollapsePlan([original, retry, { ...end, ...change }])
+    assert.deepEqual(plan.end.absorbedKeys, [])
+    assert.equal(plan.original.mode, 'interrupted_steps')
+    assert.equal(plan.retry.mode, 'interrupted_steps')
+  }
+  const hidden = computeConversationCollapsePlan([{ ...original, answerVisible: false }, { ...end, anchorRunId: 1 }])
+  assert.deepEqual(hidden.end.absorbedKeys, [])
+})
 
 test('task App unmount closes its active stream and disconnects measured layout observers', async t => {
   const f = await fixture(t), stream = await f.send()
@@ -404,6 +447,38 @@ test('task App consumes real task events, scopes repeated citation numbers, meas
   await stream.emit('complete', { answer: `${one.answer}\n\n${two.answer}`, citations: [], tasks: [one, two] }, 11)
   assert.equal(state.runStatus.value, 'completed'); assert.equal(state.showTaskList.value, false)
   assert.equal(state.composerTail.value, 0); assert.equal(componentNode(f.app, 'TurnTaskChecklist'), undefined)
+  assert.equal(state.isTurnProcessExpanded(state.currentTurnCollapseKey.value), true)
+  assert.equal(button(f.app, '查看过程'), undefined)
+})
+
+test('a streamed final answer folds the process only after completion and keeps its own citations', async t => {
+  const f = await fixture(t), stream = await f.send(), state = f.app.state()
+  const tasks = []
+  let seq = 0
+  for (const id of [1, 2, 3]) {
+    const extra = id === 3 ? { intent: 'direct', final_summary: true } : {}
+    const answer = 'Result ' + id + ' [1]', citations = [citation(10 + id)]
+    await stream.emit('task', task(id, 'pending', extra), ++seq)
+    await stream.emit('task', task(id, 'running', extra), ++seq)
+    await stream.emit('answer', { task_id: id, text: answer }, ++seq)
+    await stream.emit('citation', { task_id: id, citations }, ++seq)
+    tasks.push(task(id, 'completed', { ...extra, message_id: 900 + id, answer, citations }))
+    await stream.emit('task', tasks.at(-1), ++seq)
+  }
+  const key = state.currentTurnCollapseKey.value
+  assert.equal(state.isTurnProcessExpanded(key), true)
+  assert.equal(button(f.app, '查看过程'), undefined)
+  await stream.emit('complete', { answer: tasks[2].answer, citations: [{ ...citation(13), task_id: 3 }], tasks }, ++seq)
+  assert.equal(state.answer.value, tasks[2].answer)
+  assert.equal(state.summaryTaskIdForLive(), 3)
+  assert.equal(state.isTurnProcessExpanded(key), false)
+  const results = () => nodes(f.app.tree()).filter(n => n.type?.__reviewStub === 'LiveAnswerText')
+  assert.deepEqual(results().map(n => n.props.citations[0].version_id), [11, 12, 13])
+  await click(button(f.app, '查看过程'))
+  assert.equal(state.isTurnProcessExpanded(key), true)
+  assert.deepEqual(results().map(n => n.props.stream.text.value), tasks.map(task => task.answer))
+  await click(button(f.app, '收起过程'))
+  assert.equal(state.isTurnProcessExpanded(key), false)
 })
 
 test('task App cancellation preserves completed answers, leaves unfinished tasks unchecked and ignores old run delivery', async t => {
@@ -723,6 +798,64 @@ test('task App reopens completed task history using each task current source aut
   f.state.extra = url => url === '/api/conversation/history/501/' ? reply({ id: 501, next_before: null, results: [{ id: 701, status: 'failed', answer_visible: false, available: false, question: '', answer: '', citations: [], tasks: [] }] }) : undefined
   await state.loadHistory(501); await settle()
   assert.equal(state.runTasks.value.length, 0); assert.equal(componentNode(f.app, 'InlineCitedAnswer'), undefined)
+})
+
+test('history keeps every question outside the folded process and expands only the linked interruption', async t => {
+  const f = await fixture(t), state = f.app.state()
+  const first = task(1, 'completed', { message_id: 901, answer: 'Tray A [1]', citations: [{ ...citation(11), source_available: true }] })
+  const last = task(2, 'completed', { message_id: 902, final_summary: true, answer: 'Both trays [1]',
+    citations: [{ ...citation(12), source_available: true }] })
+  const stopped = { status: 'cancelled', answer_visible: true, available: true, answer: '', citations: [], tasks: [] }
+  const results = [
+    { ...stopped, id: 703, question: 'Continue', status: 'completed', anchor_run_id: 701, answer: last.answer, tasks: [first, last] },
+    { ...stopped, id: 702, question: 'Another question', status: 'failed' },
+    { ...stopped, id: 701, question: 'Compare trays', clarification_reply: 'Both trays' },
+  ]
+  f.state.extra = url => url === '/api/conversation/history/501/' ? reply({ id: 501, next_before: null, results }) : undefined
+  await state.loadHistory(501); await settle()
+  const turns = () => nodes(f.app.tree()).filter(n => n.type === 'article' && n.props?.['data-message-id'])
+  const questions = turn => nodes(turn).filter(n => n.props?.class === 'conversation-question').map(text)
+  const shell = turn => nodes(turn).find(n => n.props?.class === 'turn-collapse-shell')
+  const check = expanded => {
+    const [original, other, current] = turns()
+    assert.deepEqual(turns().map(n => n.props['data-turn-mode']), ['absorbed_interrupted', 'interrupted_steps', 'completed_summary'])
+    assert.deepEqual(turns().map(questions), [['Compare trays', '本轮补充：Both trays'], ['Another question'], ['Continue']])
+    assert.deepEqual(questions(shell(original)), [])
+    assert.equal(shell(original).props['aria-hidden'], !expanded)
+    assert.equal(Boolean(shell(original).props.inert), !expanded)
+    assert.equal(other.props['data-process-expanded'], true)
+    assert.equal(current.props['data-process-expanded'], expanded)
+    const answers = nodes(current).filter(n => n.type?.__reviewStub === 'InlineCitedAnswer')
+    assert.deepEqual(answers.map(n => n.props.citations[0].version_id), [11, 12])
+    const hidden = nodes(current).filter(n => n.props?.['aria-hidden'] === true).flatMap(nodes)
+    assert.equal(hidden.includes(answers[0]), !expanded)
+    assert.equal(hidden.includes(answers[1]), false)
+  }
+  check(false)
+  await click(button(f.app, '查看完整过程'))
+  check(true)
+  await click(button(f.app, '收起过程'))
+  check(false)
+  for (const replacement of [{ ...last, answer: ' ' }, { ...last, final_summary: false }]) {
+    state.historyTurns.value = [{ ...results[0], tasks: [first, replacement] }, ...results.slice(1)]
+    await settle()
+    assert.equal(state.turnPlan('turn:701').mode, 'interrupted_steps')
+    assert.equal(state.isTurnProcessExpanded('turn:703'), true)
+    assert.equal(button(f.app, '查看完整过程'), undefined)
+  }
+})
+
+test('single answers keep failed or degraded activity visible even after the turn completes', async t => {
+  const f = await fixture(t), state = f.app.state()
+  const run = { id: 701, question: 'Check tray A', status: 'completed', answer_visible: true, available: true,
+    answer: 'Partial result', citations: [], tasks: [] }
+  const step = { step_id: 'web_search', status: 'completed', elapsed_ms: 10 }
+  for (const result of ['ok', 'failed', 'fallback']) {
+    state.historyTurns.value = [{ ...run, artifacts: { steps: [{ ...step, result }], activities: [] } }]
+    assert.equal(state.isTurnProcessExpanded('turn:701'), result !== 'ok')
+  }
+  state.historyTurns.value = [{ ...run, artifacts: { steps: [], activities: [{ status: 'degraded' }] } }]
+  assert.equal(state.isTurnProcessExpanded('turn:701'), true)
 })
 
 test('task App accepts repeated named steps across task scopes and rejects a task answer outside its running state', async t => {

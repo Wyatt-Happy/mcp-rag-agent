@@ -9,7 +9,7 @@ from django.conf import settings
 from django.core import signing
 from django.test import SimpleTestCase
 
-from agent_runtime import workspace_delivery, workspace_plan
+from agent_runtime import workspace_delivery, workspace_plan, workspace_turn
 from agent_runtime.answer_review import WebLinkStream, verified_claim
 from agent_runtime.answer_visibility import AnswerVisibility, strip_private_blocks
 from agent_runtime.execution import ExecutionSettings
@@ -30,6 +30,103 @@ def _notes(count):
 
 
 class WorkspaceAnswerTests(SimpleTestCase):
+    def test_review_adds_one_final_answer_only_after_all_lookups(self):
+        done = workspace_delivery.StageChange('complete')
+
+        def lookup(number):
+            return {'task_id': number, 'intent': 'retrieve', 'question': f'Check tray {number}'}
+
+        def schedule(tasks):
+            workspace_turn.reserve_summary(tasks)
+            return workspace_turn.TurnSchedule(tasks, set(), task_mode=True, structured=True,
+                                               dialogue=True, staged=True)
+
+        single = schedule([lookup(1)])
+        self.assertEqual(single.advance(next(single.ready()), done, partial=False), (True, None))
+        self.assertIsNone(single.pending_summary)
+        self.assertEqual(list(single.ready()), [])
+        for planned in (False, True):
+            with self.subTest(planned=planned):
+                tasks = [lookup(1), lookup(2)]
+                if planned:
+                    tasks.append({'task_id': 3, 'intent': 'direct', 'kind': 'synthesis',
+                                  'depends_on': [1, 2], 'question': 'Compare trays'})
+                plan = schedule(tasks)
+                self.assertEqual(len(plan.work), 2)
+                self.assertEqual(plan.advance(next(plan.ready()), done, partial=False), (False, None))
+                extra = lookup(3)
+                add = workspace_delivery.StageChange('add', extra)
+                self.assertEqual(plan.advance(next(plan.ready()), add, partial=False), (False, extra))
+                self.assertEqual([step.number for step in plan.ready()], [3])
+                terminal, closing = plan.advance(next(plan.ready()), done, partial=False)
+                self.assertFalse(terminal)
+                self.assertEqual(closing['task_id'], 4)
+                if planned:
+                    self.assertEqual(closing['question'], 'Compare trays')
+                public = workspace_plan.public_task(closing)
+                self.assertIs(public['final_summary'], True)
+                self.assertNotIn('kind', public)
+                self.assertNotIn('depends_on', public)
+                final, = plan.ready()
+                self.assertEqual(final.source_tasks, (1, 2, 3))
+                with self.assertRaises(ValueError):
+                    plan.advance(final, done, partial=True)
+                self.assertEqual(plan.advance(final, done, partial=False), (True, None))
+                self.assertEqual(list(plan.ready()), [])
+
+    def test_only_the_host_can_mark_a_final_answer_and_its_citations(self):
+        from conversation.business_receipts import business_content_projection
+
+        row = {'question': 'Compare trays', 'title': 'Summary', 'intent': 'direct', 'final_summary': True}
+        _, receipt = workspace_plan.choose_structured_plan(
+            json.dumps({'tasks': [row]}), row['question'], has_history=False, staged=True)
+        self.assertEqual(receipt['fallback_reason'], 'invalid_plan')
+        first = {'task_id': 1, 'status': 'completed', 'answer': 'Tray A', 'citations': [{'version_id': 11}]}
+        last = {'task_id': 2, 'status': 'completed', 'answer': 'Both trays', 'final_summary': True,
+                'citations': [{'version_id': 12}, {'source_available': False}]}
+        ledger = [{'task_id': 1, 'version_id': 11}, {'task_id': 2, 'version_id': 12}]
+        self.assertEqual(turn_tasks.answer_citations(ledger, [first, last]),
+                         [ledger[1], {'source_available': False}])
+        self.assertNotIn('task_id', last['citations'][0])
+        for change in ({'answer': '  '}, {'status': 'failed'}, {'final_summary': 1}, {'final_summary': False}):
+            self.assertIsNone(turn_tasks.final_delivery([first, {**last, **change}]))
+        self.assertIsNone(turn_tasks.final_delivery([last]))
+        answer, citations, tasks = business_content_projection(last['answer'], ledger, [first, last], {2})
+        self.assertEqual((answer, citations), ('Tray A', [ledger[0]]))
+        self.assertEqual(tasks[-1]['answer'], '')
+        self.assertIsNone(turn_tasks.final_delivery(tasks))
+
+    def test_continuations_require_current_events_and_an_earlier_anchor_in_the_same_conversation(self):
+        turns = [SimpleNamespace(pk=pk, task_kind='qa', scope_mode='auto', content_retired_at=None,
+                                 conversation_id=5, last_event_sequence=3) for pk in range(10, 16)]
+        with patch('conversation.models.StreamEvent.objects.filter') as events, \
+                patch('conversation.models.ConversationRun.objects.filter') as runs:
+            events.return_value.order_by.return_value.values_list.return_value = [
+                (pk, 2, {'action': 'continue_previous', 'anchor_run_id': anchor})
+                for pk, anchor in zip(range(10, 16), (1, 2, 12, True, 1, 3))
+            ] + [(14, 3, {'action': 'answer_current'}), (10, 4, {'action': 'answer_current'})]
+            runs.return_value.values_list.return_value = [(1, 5), (2, 6)]
+            self.assertEqual(turn_tasks.continuation_links(turns), {10: {'anchor_run_id': 1}})
+            filters = runs.call_args.kwargs
+            self.assertEqual(set(filters['pk__in']), {1, 2, 3})
+            self.assertTrue(filters['conversation__deleted_at__isnull'])
+            self.assertTrue(filters['content_retired_at__isnull'])
+
+    def test_early_stop_publishes_only_a_checked_cancellation_and_its_anchor(self):
+        from conversation import services
+
+        user = object()
+        run = SimpleNamespace(last_event_sequence=7, answer='Not for replay', citations=[{'version_id': 11}])
+        with patch.object(services, 'pending_stop_run', side_effect=[None, run]) as check, \
+                patch.object(turn_tasks, 'continuation_link', return_value={'anchor_run_id': 3}) as link:
+            self.assertIsNone(services.pending_stop_event(user, 8))
+            link.assert_not_called()
+            event = services.pending_stop_event(user, 8)
+            check.assert_called_with(user, 8)
+            link.assert_called_once_with(run)
+            self.assertEqual((event.sequence, event.event_type), (7, 'cancelled'))
+            self.assertEqual(event.payload, {'reason': 'user_cancelled', 'anchor_run_id': 3})
+
     def test_staged_plan_keeps_independent_requests_and_only_earlier_dependencies(self):
         rows = [{'title': name, 'question': f'Find the {name} date', 'intent': 'retrieve'}
                 for name in ('sowing', 'sprouting', 'transplant', 'harvest')]

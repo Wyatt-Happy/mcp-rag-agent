@@ -32,12 +32,12 @@
     "web_pages.py": "f68f23b6ae5a1775f9402dab6d464c924d934abae000f48f1e498726e96e1a98",
     "web_research.py": "8e9ff9d2553d12e341059b6233ada97c3112a264f049ed630fab3b77f3302511",
     "web_sources.py": "3bc08b17c557e4a5b2c047e6ef43d117c058083683556663b9b8519ebe6b9694",
-    "workspace_answer.py": "305ce515b77fe1248a2d635bc1d45f8b1ee0dbfb9a6e9ba0c80d7036cb523e40",
+    "workspace_answer.py": "962146d7ff6d079e6c534484f565e151bb8945bff9a6f83c73eeb6b86ace98f0",
     "workspace_compare.py": "0a71ff50ce53315c21c1e810cbd745e5dd2390a4e1f9c726b7de29439ceebb5f",
-    "workspace_delivery.py": "9ec970a17a6dfecd65d6773e60d863ddc66a5526cbb07fa848240eed8b6ea488",
+    "workspace_delivery.py": "14ccd49fb0f39c0fed09e3776e619f0a16039fc61fd75c3ee5642f5d9a90f4c4",
     "workspace_graph.py": "1ce45de8441bf05493422c4af7863716a3ebb5bfda56b1c0c7a683245fce0f79",
-    "workspace_plan.py": "dbcf3e3a62656dfb8e48a3e4783f6760635867da2d2a5572c54508fff96e85b4",
+    "workspace_plan.py": "8fb9f1028e2e2ddae57412ae178c07b67140fa47a0910038367bc3b0e7b8e2cd",
     "workspace_stream.py": "7ba83cf5630d32d6e5782c096753c41346677ddac367a10deb82f5b660b9a733",
-    "workspace_turn.py": "ede91ecb437f38c95b7cdd3061332aa7e3b2792e347f7d8e50e75c9d81dd7af5"
+    "workspace_turn.py": "87aef620a1df31daa998d53f9e0fcbbe7a6d513400e83720a1a0ef84f1ddf0b3"
   }
 }

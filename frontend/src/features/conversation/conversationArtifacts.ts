@@ -491,3 +491,74 @@ export function groupInterleavedActivities(activities: readonly ConversationActi
   flush()
   return blocks
 }
+
+export type TurnCollapseMode = 'live_steps' | 'interrupted_steps' | 'completed_summary' | 'absorbed_interrupted'
+
+export type TurnCollapseInput = {
+  key: string
+  status: string
+  runId?: number | null
+  anchorRunId?: number | null
+  hasFinalAnswer?: boolean
+  answerVisible?: boolean
+}
+
+export type TurnCollapsePlanEntry = {
+  key: string
+  mode: TurnCollapseMode
+  absorbedByKey: string | null
+  absorbedKeys: string[]
+}
+
+const INTERRUPTED_TURN_STATUSES = new Set(['cancelled', 'failed', 'awaiting_input', 'disconnected', 'unknown'])
+
+export function computeConversationCollapsePlan(
+  turns: readonly TurnCollapseInput[],
+): Record<string, TurnCollapsePlanEntry> {
+  const plan: Record<string, TurnCollapsePlanEntry> = {}
+  // The server can name either the original question or an interrupted
+  // continuation. Never infer continuation from adjacent messages.
+  const roots = new Map<number, number>()
+  const pending = new Map<number, string[]>()
+
+  for (const entry of turns) {
+    const { key, status, runId, anchorRunId } = entry
+    // Legacy or redacted task lists have no replacement for the individual answers.
+    const mode = INTERRUPTED_TURN_STATUSES.has(status) ? 'interrupted_steps'
+      : status === 'completed' && entry.answerVisible !== false && entry.hasFinalAnswer === true
+        ? 'completed_summary' : 'live_steps'
+    plan[key] = { key, mode, absorbedByKey: null, absorbedKeys: [] }
+    if (entry.answerVisible === false || !positive(runId)) continue
+
+    const parent = positive(anchorRunId) && anchorRunId < runId ? roots.get(anchorRunId) : undefined
+    const root = parent ?? runId
+    if (mode === 'interrupted_steps') {
+      roots.set(runId, root)
+      const chain = pending.get(root) ?? []
+      chain.push(key)
+      pending.set(root, chain)
+    } else if (mode === 'completed_summary') {
+      roots.set(runId, runId)
+      if (parent === undefined) continue
+      const chain = pending.get(parent) ?? []
+      plan[key].absorbedKeys = chain
+      for (const previous of chain) {
+        plan[previous].mode = 'absorbed_interrupted'
+        plan[previous].absorbedByKey = key
+      }
+      pending.delete(parent)
+    }
+  }
+
+  return plan
+}
+
+export function resolveSummarySectionTaskId(
+  sections: readonly { task: TurnTask }[],
+): number | null {
+  if (sections.length <= 1) return null
+  const { task } = sections[sections.length - 1]!
+  // A previous non-empty step is not a replacement for a redacted summary.
+  return task.final_summary === true && task.status === 'completed' && task.answer?.trim()
+    ? task.task_id : null
+}
