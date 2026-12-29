@@ -3690,8 +3690,8 @@ export default { components: { DocumentWorkbench, FileWorkspace, GroupWorkspace,
 .conversation-compose-area { position: relative; z-index: 3; }
 .conversation-task-overlay { position: absolute; inset: auto 24px calc(100% + 8px); max-height: min(50dvh, 24rem); overflow-y: auto; }
 @media (max-width: 720px) { .conversation-task-overlay { left: 0; right: 0; } }
-.conversation-task-answer + .conversation-task-answer { margin-top: 24px; }
-.conversation-task-answer h3 { margin: 0 0 10px; font-size: 15px; line-height: 1.6; }
+.conversation-task-answer + .conversation-task-answer { margin-top: 18px; }
+.conversation-task-answer > h3 { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; overflow-wrap: anywhere; margin: 0 0 6px; font-size: 12px; font-weight: 550; color: var(--muted); line-height: 1.5; }
 .session-check { display: grid; place-items: center; min-height: 100svh; background: var(--mra-bg); color: var(--mra-text); font-size: 14px; }
 .session-check-inner { display: grid; justify-items: center; gap: 14px; color: var(--muted); font-size: 13px; letter-spacing: 0.04em; }
 .session-check-mark { width: 38px; height: 38px; color: var(--mra-brand); animation: mra-session-breathe 1.8s ease-in-out infinite; }

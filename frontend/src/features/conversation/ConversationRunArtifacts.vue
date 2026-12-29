@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, useId, watch } from 'vue'
-import { hasBusinessOnlyReceipt, partitionTurnArtifacts } from './conversationArtifacts'
+import { groupInterleavedActivities, hasBusinessOnlyReceipt, partitionTurnArtifacts } from './conversationArtifacts'
 import type {
   AgentRoleId,
   ConversationActivity,
@@ -9,6 +9,7 @@ import type {
   ConversationComparison,
   ComparisonClassification,
   IntentResult,
+  InterleavedActivityBlock,
 } from './conversationArtifacts'
 import type { TurnTask } from './turnTasks'
 import ConversationReasoningText from './ConversationReasoningText.vue'
@@ -61,6 +62,8 @@ const stepsExpanded = computed(() => manualOpen.value ?? automaticOpen.value)
 const taskOverrides = ref<Partial<Record<number, boolean>>>({})
 const openActivityIds = ref(new Set<string>())
 const openStepReasoning = ref<Record<string, boolean>>({})
+const openActionGroups = ref<Record<string, boolean>>({})
+const openStepGroups = ref<Record<number, boolean>>({})
 const showAllEvidence = ref(false)
 const fullReasoning = ref(false)
 
@@ -82,14 +85,22 @@ const singleCompleted = computed(() => {
   const id = sectionId.value ?? 1
   return phase.value === 'completed' && !props.comparison && props.tasks.length <= 1
     && props.tasks.every(task => task.status === 'completed') && reportedTasks.value.has(id)
-    && props.steps.every(step => (!step.task_id || step.task_id === id) && step.status === 'completed')
+    && props.steps.every(step => (!step.task_id || step.task_id === id) && stepState(step) === 'completed')
     && props.activities.every(item => (!item.task_id || item.task_id === id) && item.status === 'completed')
 })
 const planned = computed(() => (props.plannedCount ?? 0) > 1 && phase.value === 'completed'
-  && props.steps.every(step => step.status === 'completed' && !step.task_id)
+  && props.steps.every(step => stepState(step) === 'completed' && !step.task_id)
   && props.activities.every(item => item.status === 'completed' && !item.task_id))
+// A section is part of a larger answer even when it contains only task 1.
+// Collapse only a complete standalone answer once the text is on screen.
+const compactAnswer = computed(() => singleCompleted.value && !sectionId.value && props.hasAnswer)
+const inlineInterleaved = computed(() =>
+  hasReports.value && !planned.value && !compactAnswer.value && !props.comparison
+  && (phase.value === 'running' || phase.value === 'completed')
+)
+const groupSteps = computed(() => hasReports.value && !compactAnswer.value && !planned.value)
 const displayedActivities = computed(() => {
-  if (!singleCompleted.value || sectionId.value) return props.activities
+  if (!compactAnswer.value) return props.activities
   const reports = props.activities.filter(item => item.kind === 'narration')
   // Keep the most informative receipt at its original position, along with
   // every tool event. The answer and replay payload are never rewritten.
@@ -98,7 +109,8 @@ const displayedActivities = computed(() => {
 })
 const autoMode = computed(() => {
   if (!hasTrace.value) return 'empty'
-  if (singleCompleted.value || planned.value) return 'summary'
+  if (inlineInterleaved.value) return 'reports'
+  if (compactAnswer.value || planned.value) return 'summary'
   if (hasReports.value) return 'reports'
   if (props.historical) return 'summary'
   if (phase.value === 'failed' || phase.value === 'cancelled') return 'interrupted'
@@ -113,6 +125,8 @@ watch([autoMode, () => props.reduceMotion], ([mode, reduced], previous, cleanup)
     taskOverrides.value = {}
     openActivityIds.value.clear()
     openStepReasoning.value = {}
+    openActionGroups.value = {}
+    openStepGroups.value = {}
     showAllEvidence.value = false
     fullReasoning.value = false
   } else if (mode === 'interrupted' || mode === 'live' || mode === 'reports') {
@@ -133,7 +147,10 @@ function pinOpen() {
 }
 function toggleTimeline() {
   manualOpen.value = !stepsExpanded.value
-  if (manualOpen.value && props.reasoningDeferred) emit('loadReasoning')
+  loadOnOpen(manualOpen.value)
+}
+function loadOnOpen(open: boolean) {
+  if (open && props.reasoningDeferred) emit('loadReasoning')
 }
 function isStepReasoningOpen(step: ConversationStep) {
   if (!step.reasoning) return false
@@ -166,6 +183,44 @@ watch(() => props.activities, activities => {
 })
 function hasActivityDetails(item: ConversationActivity) {
   return Boolean(item.reasoning || item.input_summary || item.output_summary)
+}
+type ActionGroupBlock = Extract<InterleavedActivityBlock, { kind: 'action_group' }>
+function isActionGroupOpen(block: ActionGroupBlock) {
+  const explicit = openActionGroups.value[block.id]
+  if (explicit !== undefined) return explicit
+  if (block.hasActive || block.hasFailure || phase.value === 'running') return true
+  return !hasReports.value
+}
+function toggleActionGroup(block: ActionGroupBlock) {
+  pinOpen()
+  openActionGroups.value[block.id] = !isActionGroupOpen(block)
+  loadOnOpen(openActionGroups.value[block.id])
+}
+function isStepGroupOpen(task: TurnTask | null, steps: ConversationStep[]) {
+  if (!groupSteps.value) return true
+  const key = task?.task_id ?? 0
+  const explicit = openStepGroups.value[key]
+  if (explicit !== undefined) return explicit
+  return steps.some(step => stepState(step) !== 'completed' || step.reasoningStatus === 'streaming')
+}
+function toggleStepGroup(task: TurnTask | null, steps: ConversationStep[]) {
+  pinOpen()
+  const key = task?.task_id ?? 0
+  openStepGroups.value[key] = !isStepGroupOpen(task, steps)
+  loadOnOpen(openStepGroups.value[key])
+}
+function stepGroupSummary(steps: ConversationStep[]) {
+  const active = steps.find(step => step.status === 'started')
+  if (active) return `正在${stepLabels[active.step_id]}…`
+  if (steps.some(step => step.status !== 'completed')) return `已处理 ${steps.length} 个步骤（含未完成项）`
+  if (steps.some(step => stepState(step) === 'degraded')) return `已处理 ${steps.length} 个步骤（含提示）`
+  return `已完成 ${steps.length} 个处理步骤`
+}
+function stepGroupStatus(steps: ConversationStep[]) {
+  if (steps.some(step => step.status === 'started')) return 'started'
+  if (steps.some(step => step.status === 'failed')) return 'failed'
+  if (steps.some(step => step.status === 'cancelled' || step.result === 'failed' || step.result === 'fallback')) return 'degraded'
+  return 'completed'
 }
 function activityLabel(item: ConversationActivity) {
   if (item.kind !== 'narration' || !item.task_id || (!props.tasks.length && !singleCompleted.value)) return item.label
@@ -223,7 +278,9 @@ function resultLabel(step: ConversationStep) {
 }
 const stepKey = (step: ConversationStep) => `${step.task_id || 0}:${step.step_id}`
 const seconds = (ms: number) => `${(ms / 1000).toFixed(1)} 秒`
-const stepState = (step: ConversationStep) => step.result === 'failed' || step.result === 'fallback' ? 'degraded' : step.status
+function stepState(step: ConversationStep) {
+  return step.result === 'failed' || step.result === 'fallback' ? 'degraded' : step.status
+}
 const statusLabels: Record<ConversationStep['status'], string> = {
   started: '进行中', completed: '已完成', failed: '未完成', cancelled: '已中止',
 }
@@ -279,11 +336,13 @@ const phaseMarks = { running: '', completed: '✓', paused: 'Ⅱ', failed: '!', 
 const sections = computed(() => {
   const trace = partitionTurnArtifacts(props.tasks, props.steps, displayedActivities.value)
   return [
-    { task: null, ...trace.global, measured: [] },
-    ...trace.sections.map(section => ({
-      ...section, measured: section.steps.filter(step => step.status === 'completed'),
-    })),
-  ]
+    { task: null, ...trace.global },
+    ...trace.sections,
+  ].map(section => ({
+    ...section,
+    blocks: groupInterleavedActivities(section.activities),
+    measured: section.steps.filter(step => step.status === 'completed'),
+  }))
 })
 
 function taskOpen(task: TurnTask | null) {
@@ -366,8 +425,8 @@ const classificationLabels: Record<ComparisonClassification, string> = {
 
 <template>
   <section v-if="hasTrace || comparison || evidenceSources.length" class="run-artifacts" aria-label="任务轨迹与资料比较">
-    <div v-if="hasTrace" class="execution-timeline" :data-state="phase" :data-reduce-motion="reduceMotion">
-      <button type="button" class="timeline-header" :aria-expanded="stepsExpanded" :aria-controls="stepsId"
+    <div v-if="hasTrace" class="execution-timeline" :data-state="phase" :data-interleaved="hasReports" :data-inline-stream="inlineInterleaved" :data-reduce-motion="reduceMotion">
+      <button v-if="!inlineInterleaved" type="button" class="timeline-header" :aria-expanded="stepsExpanded" :aria-controls="stepsId"
         @click="toggleTimeline">
         <span class="timeline-badge" aria-hidden="true">
           <svg v-if="phase === 'completed'" class="timeline-badge-check" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -382,9 +441,11 @@ const classificationLabels: Record<ComparisonClassification, string> = {
         <span class="timeline-chevron" aria-hidden="true"></span>
       </button>
       <span class="ws-sr-only" aria-live="polite">{{ title }}</span>
-      <div :id="stepsId" class="timeline-panel" :data-expanded="stepsExpanded" :aria-hidden="!stepsExpanded"
-        :inert="!stepsExpanded || undefined" @focusin="pinOpen">
-        <div class="timeline-clip timeline-groups">
+      <div :id="stepsId" :class="inlineInterleaved ? 'timeline-inline-shell' : 'timeline-panel'"
+        :data-expanded="inlineInterleaved ? true : stepsExpanded"
+        :aria-hidden="inlineInterleaved ? undefined : !stepsExpanded"
+        :inert="(!inlineInterleaved && !stepsExpanded) || undefined" @focusin="pinOpen">
+        <div :class="inlineInterleaved ? 'timeline-groups timeline-inline-stream' : 'timeline-clip timeline-groups'">
           <div v-for="section in sections" :key="section.task?.task_id ?? 0" :class="{ 'timeline-group': section.task }">
             <button v-if="section.task && (section.steps.length || section.activities.length)" type="button" class="timeline-task-toggle"
               :aria-controls="`${stepsId}-task-${section.task.task_id}`" :aria-expanded="taskOpen(section.task)"
@@ -404,56 +465,79 @@ const classificationLabels: Record<ComparisonClassification, string> = {
               :class="section.task ? 'timeline-panel' : undefined" :data-expanded="taskOpen(section.task)"
               :aria-hidden="!taskOpen(section.task)" :inert="!taskOpen(section.task) || undefined">
               <div :class="section.task ? 'timeline-clip' : undefined">
-                <!-- 动态协作活动流（旁白 / 并行 Agent / 工具 & MCP / 线索二跳） -->
+                <!-- 动态协作活动流（步骤叙述正文与可折叠工具/代理调用组交替呈现） -->
                 <div v-if="section.activities.length" class="stream-activities" :data-reports="hasReports" aria-label="动态执行轨迹"
                   :aria-live="hasReports && !historical ? 'polite' : 'off'" aria-relevant="additions">
-                  <template v-for="item in section.activities" :key="item.action_id">
-                    <p v-if="item.kind === 'narration'" class="stream-narrator" :data-state="item.status">{{ activityLabel(item) }}</p>
-                    <div v-else class="stream-activity" :class="{ 'is-hop': Boolean(item.parent_action_id), 'is-open': openActivityIds.has(item.action_id) }"
-                      :data-state="item.status">
-                      <button v-if="hasActivityDetails(item)" type="button" class="stream-activity-row" :aria-expanded="openActivityIds.has(item.action_id)"
-                        @click="toggleActivity(item.action_id)">
-                        <span class="stream-activity-left">
-                          <span v-if="item.roles?.length" class="stream-avatar-stack" aria-hidden="true">
-                            <span v-for="role in item.roles" :key="role" class="stream-role-chip" :data-role="role">{{ roleBadgeMeta[role].code }}</span>
-                          </span>
-                        <span v-else class="stream-role-chip" :data-role="item.role" :title="roleBadgeMeta[item.role].label" aria-hidden="true">{{ roleBadgeMeta[item.role].code }}</span>
-                          <span class="stream-activity-label">{{ activityLabel(item) }}</span>
-                          <span v-if="item.detail" class="stream-activity-pill" :data-state="item.status">{{ item.detail }}</span>
+                  <template v-for="block in section.blocks" :key="block.id">
+                    <p v-if="block.kind === 'narrative'" class="stream-narrator" :data-state="block.item.status">{{ activityLabel(block.item) }}</p>
+                    <div v-else class="stream-action-group" :data-state="block.status" :data-open="isActionGroupOpen(block)">
+                      <button type="button" class="stream-action-group-toggle" :aria-expanded="isActionGroupOpen(block)"
+                        :aria-controls="`${stepsId}-${block.id}`" @click="toggleActionGroup(block)">
+                        <span class="stream-group-icon" :data-state="block.status" aria-hidden="true">
+                          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+                            <rect x="2" y="3" width="12" height="10" rx="2.2" />
+                            <path d="m5.2 6.6 2 1.6-2 1.6M8.6 9.8h2.4" />
+                          </svg>
                         </span>
-                        <span class="stream-activity-right">
-                          <span v-if="item.elapsed_ms !== undefined" class="timeline-step-time">{{ seconds(item.elapsed_ms) }}</span>
-                          <span class="stream-activity-chevron" aria-hidden="true">›</span>
-                        </span>
+                        <span class="stream-action-group-summary">{{ block.summary }}</span>
+                        <span v-if="block.hasFailure" class="stream-group-status-tag" :data-state="block.status">{{ block.status === 'failed' ? '含失败' : block.status === 'cancelled' ? '含中止' : '含提示' }}</span>
+                        <span v-if="block.elapsedMs > 0" class="stream-action-group-time">{{ block.items.length > 1 ? '累计 ' : '' }}{{ seconds(block.elapsedMs) }}</span>
+                        <span class="stream-action-group-chevron" aria-hidden="true"></span>
                       </button>
-                      <div v-else class="stream-activity-row static">
-                        <span class="stream-activity-left">
-                          <span v-if="item.roles?.length" class="stream-avatar-stack" aria-hidden="true">
-                            <span v-for="role in item.roles" :key="role" class="stream-role-chip" :data-role="role">{{ roleBadgeMeta[role].code }}</span>
-                          </span>
-                        <span v-else class="stream-role-chip" :data-role="item.role" :title="roleBadgeMeta[item.role].label" aria-hidden="true">{{ roleBadgeMeta[item.role].code }}</span>
-                          <span class="stream-activity-label">{{ activityLabel(item) }}</span>
-                          <span v-if="item.detail" class="stream-activity-pill" :data-state="item.status">{{ item.detail }}</span>
-                        </span>
-                        <span class="stream-activity-right">
-                          <span v-if="item.elapsed_ms !== undefined" class="timeline-step-time">{{ seconds(item.elapsed_ms) }}</span>
-                        </span>
-                      </div>
-                      <div v-if="hasActivityDetails(item)" class="stream-inspector-grid" :data-open="openActivityIds.has(item.action_id)"
-                        :aria-hidden="!openActivityIds.has(item.action_id)" :inert="!openActivityIds.has(item.action_id) || undefined">
-                        <div class="stream-inspector-clip">
-                          <div class="stream-inspector-card">
-                            <div v-if="item.reasoning" class="stream-inspector-section">
-                              <span class="stream-inspector-kicker">局部思考链路</span>
-                              <p class="stream-inspector-reasoning">{{ item.reasoning }}</p>
-                            </div>
-                            <div v-if="item.input_summary" class="stream-inspector-section">
-                              <span class="stream-inspector-kicker">脱敏入参</span>
-                              <code class="stream-inspector-code">{{ item.input_summary }}</code>
-                            </div>
-                            <div v-if="item.output_summary" class="stream-inspector-section">
-                              <span class="stream-inspector-kicker">结构化回执</span>
-                              <code class="stream-inspector-code">{{ item.output_summary }}</code>
+                      <div :id="`${stepsId}-${block.id}`" class="stream-action-group-grid" :data-open="isActionGroupOpen(block)"
+                        :aria-hidden="!isActionGroupOpen(block)" :inert="!isActionGroupOpen(block) || undefined">
+                        <div class="stream-action-group-clip">
+                          <div class="stream-action-group-list">
+                            <div v-for="item in block.items" :key="item.action_id" class="stream-activity"
+                              :class="{ 'is-hop': Boolean(item.parent_action_id), 'is-open': openActivityIds.has(item.action_id) }"
+                              :data-state="item.status">
+                              <button v-if="hasActivityDetails(item)" type="button" class="stream-activity-row" :aria-expanded="openActivityIds.has(item.action_id)"
+                                @click="toggleActivity(item.action_id)">
+                                <span class="stream-activity-left">
+                                  <span v-if="item.roles?.length" class="stream-avatar-stack" aria-hidden="true">
+                                    <span v-for="role in item.roles" :key="role" class="stream-role-chip" :data-role="role">{{ roleBadgeMeta[role].code }}</span>
+                                  </span>
+                                  <span v-else class="stream-role-chip" :data-role="item.role" :title="roleBadgeMeta[item.role].label" aria-hidden="true">{{ roleBadgeMeta[item.role].code }}</span>
+                                  <span class="stream-activity-label">{{ activityLabel(item) }}</span>
+                                  <span v-if="item.detail" class="stream-activity-pill" :data-state="item.status">{{ item.detail }}</span>
+                                </span>
+                                <span class="stream-activity-right">
+                                  <span v-if="item.elapsed_ms !== undefined" class="timeline-step-time">{{ seconds(item.elapsed_ms) }}</span>
+                                  <span class="stream-activity-chevron" aria-hidden="true">›</span>
+                                </span>
+                              </button>
+                              <div v-else class="stream-activity-row static">
+                                <span class="stream-activity-left">
+                                  <span v-if="item.roles?.length" class="stream-avatar-stack" aria-hidden="true">
+                                    <span v-for="role in item.roles" :key="role" class="stream-role-chip" :data-role="role">{{ roleBadgeMeta[role].code }}</span>
+                                  </span>
+                                  <span v-else class="stream-role-chip" :data-role="item.role" :title="roleBadgeMeta[item.role].label" aria-hidden="true">{{ roleBadgeMeta[item.role].code }}</span>
+                                  <span class="stream-activity-label">{{ activityLabel(item) }}</span>
+                                  <span v-if="item.detail" class="stream-activity-pill" :data-state="item.status">{{ item.detail }}</span>
+                                </span>
+                                <span class="stream-activity-right">
+                                  <span v-if="item.elapsed_ms !== undefined" class="timeline-step-time">{{ seconds(item.elapsed_ms) }}</span>
+                                </span>
+                              </div>
+                              <div v-if="hasActivityDetails(item)" class="stream-inspector-grid" :data-open="openActivityIds.has(item.action_id)"
+                                :aria-hidden="!openActivityIds.has(item.action_id)" :inert="!openActivityIds.has(item.action_id) || undefined">
+                                <div class="stream-inspector-clip">
+                                  <div class="stream-inspector-card">
+                                    <div v-if="item.reasoning" class="stream-inspector-section">
+                                      <span class="stream-inspector-kicker">局部思考链路</span>
+                                      <p class="stream-inspector-reasoning">{{ item.reasoning }}</p>
+                                    </div>
+                                    <div v-if="item.input_summary" class="stream-inspector-section">
+                                      <span class="stream-inspector-kicker">脱敏入参</span>
+                                      <code class="stream-inspector-code">{{ item.input_summary }}</code>
+                                    </div>
+                                    <div v-if="item.output_summary" class="stream-inspector-section">
+                                      <span class="stream-inspector-kicker">结构化回执</span>
+                                      <code class="stream-inspector-code">{{ item.output_summary }}</code>
+                                    </div>
+                                  </div>
+                                </div>
+                              </div>
                             </div>
                           </div>
                         </div>
@@ -462,52 +546,72 @@ const classificationLabels: Record<ComparisonClassification, string> = {
                   </template>
                 </div>
 
-                <!-- 兼容旧版步骤序列，沿用动态流的单行展示和按需展开方式 -->
-                <ol v-if="section.steps.length" class="timeline-steps" :aria-label="section.task ? `${section.task.title}的执行步骤` : '实际执行步骤'">
-                  <li v-for="step in section.steps" :key="stepKey(step)" class="timeline-step"
-                    :class="{ 'is-open': isStepReasoningOpen(step) }" :data-state="stepState(step)">
-                    <button v-if="step.reasoning" type="button" class="timeline-step-row is-expandable"
-                      :aria-expanded="isStepReasoningOpen(step)" @click="toggleStepReasoning(step)">
-                      <span class="timeline-step-left">
-                        <span class="stream-role-chip" :data-role="stepRoleMap[step.step_id]"
-                          :title="roleBadgeMeta[stepRoleMap[step.step_id]].label" aria-hidden="true">
-                          {{ roleBadgeMeta[stepRoleMap[step.step_id]].code }}
-                        </span>
-                        <span class="timeline-step-name">{{ stepLabels[step.step_id] }}</span>
-                        <span class="timeline-step-pill" :data-state="stepState(step)">{{ resultLabel(step) }}</span>
-                      </span>
-                      <span class="timeline-step-right">
-                        <span class="timeline-step-thinking">
-                          {{ step.reasoningStatus === 'streaming' ? '思考中' : step.reasoningElapsedMs !== undefined ? `思考 ${seconds(step.reasoningElapsedMs)}` : '查看思考' }}
-                        </span>
-                        <span class="stream-activity-chevron" aria-hidden="true">›</span>
-                      </span>
-                    </button>
-                    <div v-else class="timeline-step-row">
-                      <span class="timeline-step-left">
-                        <span class="stream-role-chip" :data-role="stepRoleMap[step.step_id]"
-                          :title="roleBadgeMeta[stepRoleMap[step.step_id]].label" aria-hidden="true">
-                          {{ roleBadgeMeta[stepRoleMap[step.step_id]].code }}
-                        </span>
-                        <span class="timeline-step-name">{{ stepLabels[step.step_id] }}</span>
-                        <span class="timeline-step-pill" :data-state="stepState(step)">{{ resultLabel(step) }}</span>
-                      </span>
-                      <span class="timeline-step-right">
-                        <span v-if="step.status === 'completed'" class="timeline-step-time">{{ seconds(step.elapsed_ms) }}</span>
-                      </span>
+                <!-- 旧对话若没有阶段汇报，继续按原顺序平铺步骤。 -->
+                <div v-if="section.steps.length" :class="{ 'stream-step-group': groupSteps }" :data-state="stepGroupStatus(section.steps)"
+                  :data-open="isStepGroupOpen(section.task, section.steps)">
+                  <button v-if="groupSteps" type="button" class="stream-action-group-toggle" :aria-expanded="isStepGroupOpen(section.task, section.steps)"
+                    :aria-controls="`${stepsId}-steps-${section.task?.task_id ?? 0}`" @click="toggleStepGroup(section.task, section.steps)">
+                    <span class="stream-group-icon" :data-state="stepGroupStatus(section.steps)" aria-hidden="true">
+                      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M3 4.5h10M3 8h7M3 11.5h5" />
+                      </svg>
+                    </span>
+                    <span class="stream-action-group-summary">{{ stepGroupSummary(section.steps) }}</span>
+                    <span v-if="inlineInterleaved && !section.task && durationLabel" class="stream-action-group-time">{{ durationLabel }}</span>
+                    <span class="stream-action-group-chevron" aria-hidden="true"></span>
+                  </button>
+                  <div :id="`${stepsId}-steps-${section.task?.task_id ?? 0}`" :class="{ 'stream-action-group-grid': groupSteps }"
+                    :data-open="isStepGroupOpen(section.task, section.steps)" :aria-hidden="!isStepGroupOpen(section.task, section.steps)"
+                    :inert="!isStepGroupOpen(section.task, section.steps) || undefined">
+                    <div :class="{ 'stream-action-group-clip': groupSteps }">
+                      <ol class="timeline-steps" :class="{ 'stream-step-group-list': groupSteps }" :aria-label="section.task ? `${section.task.title}的执行步骤` : '实际执行步骤'">
+                        <li v-for="step in section.steps" :key="stepKey(step)" class="timeline-step"
+                          :class="{ 'is-open': isStepReasoningOpen(step) }" :data-state="stepState(step)">
+                          <button v-if="step.reasoning" type="button" class="timeline-step-row is-expandable"
+                            :aria-expanded="isStepReasoningOpen(step)" @click="toggleStepReasoning(step)">
+                            <span class="timeline-step-left">
+                              <span class="stream-role-chip" :data-role="stepRoleMap[step.step_id]"
+                                :title="roleBadgeMeta[stepRoleMap[step.step_id]].label" aria-hidden="true">
+                                {{ roleBadgeMeta[stepRoleMap[step.step_id]].code }}
+                              </span>
+                              <span class="timeline-step-name">{{ stepLabels[step.step_id] }}</span>
+                              <span class="timeline-step-pill" :data-state="stepState(step)">{{ resultLabel(step) }}</span>
+                            </span>
+                            <span class="timeline-step-right">
+                              <span class="timeline-step-thinking">
+                                {{ step.reasoningStatus === 'streaming' ? '思考中' : step.reasoningElapsedMs !== undefined ? `思考 ${seconds(step.reasoningElapsedMs)}` : '查看思考' }}
+                              </span>
+                              <span class="stream-activity-chevron" aria-hidden="true">›</span>
+                            </span>
+                          </button>
+                          <div v-else class="timeline-step-row">
+                            <span class="timeline-step-left">
+                              <span class="stream-role-chip" :data-role="stepRoleMap[step.step_id]"
+                                :title="roleBadgeMeta[stepRoleMap[step.step_id]].label" aria-hidden="true">
+                                {{ roleBadgeMeta[stepRoleMap[step.step_id]].code }}
+                              </span>
+                              <span class="timeline-step-name">{{ stepLabels[step.step_id] }}</span>
+                              <span class="timeline-step-pill" :data-state="stepState(step)">{{ resultLabel(step) }}</span>
+                            </span>
+                            <span class="timeline-step-right">
+                              <span v-if="step.status === 'completed'" class="timeline-step-time">{{ seconds(step.elapsed_ms) }}</span>
+                            </span>
+                          </div>
+                          <div v-if="step.reasoning" class="stream-inspector-grid timeline-step-reasoning-grid"
+                            :data-open="isStepReasoningOpen(step)" :aria-hidden="!isStepReasoningOpen(step)"
+                            :inert="!isStepReasoningOpen(step) || undefined">
+                            <div class="stream-inspector-clip">
+                              <ConversationReasoningText :text="step.reasoning"
+                                :streaming="step.reasoningStatus === 'streaming'"
+                                :compact="automaticOpen && !fullReasoning && phase !== 'failed' && phase !== 'cancelled'"
+                                @expand="expandReasoning(step)" />
+                            </div>
+                          </div>
+                        </li>
+                      </ol>
                     </div>
-                    <div v-if="step.reasoning" class="stream-inspector-grid timeline-step-reasoning-grid"
-                      :data-open="isStepReasoningOpen(step)" :aria-hidden="!isStepReasoningOpen(step)"
-                      :inert="!isStepReasoningOpen(step) || undefined">
-                      <div class="stream-inspector-clip">
-                        <ConversationReasoningText :text="step.reasoning"
-                          :streaming="step.reasoningStatus === 'streaming'"
-                          :compact="automaticOpen && !fullReasoning && phase !== 'failed' && phase !== 'cancelled'"
-                          @expand="expandReasoning(step)" />
-                      </div>
-                    </div>
-                  </li>
-                </ol>
+                  </div>
+                </div>
               </div>
             </div>
           </div>

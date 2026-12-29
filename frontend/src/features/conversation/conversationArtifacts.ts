@@ -382,3 +382,112 @@ export function isConversationComparison(value: unknown): value is ConversationC
   return leftVersions.size <= 1 && rightVersions.size <= 1
     && ![...leftVersions].some(id => rightVersions.has(id))
 }
+
+export type InterleavedActivityBlock =
+  | { kind: 'narrative'; id: string; item: ConversationActivity }
+  | {
+    kind: 'action_group'
+    id: string
+    items: ConversationActivity[]
+    summary: string
+    status: ActivityStatus
+    elapsedMs: number
+    hasActive: boolean
+    hasFailure: boolean
+    roles: AgentRoleId[]
+  }
+
+const ACTION_STATUS_PRIORITY: Record<ActivityStatus, number> = {
+  started: 5,
+  failed: 4,
+  degraded: 3,
+  cancelled: 2,
+  completed: 1,
+}
+
+export function summarizeActionGroup(items: readonly ConversationActivity[]): string {
+  const activeItems = items.filter(item => item.status === 'started')
+  if (activeItems.length === 1) {
+    const label = activeItems[0]!.label.trim()
+    return label.startsWith('正在') ? label : `正在执行 ${label}`
+  }
+  if (activeItems.length > 1) return `正在执行 ${activeItems.length} 项工具与代理…`
+
+  let agentCount = 0
+  let mcpCount = 0
+  let docCount = 0
+  let workbookCount = 0
+  let webCount = 0
+  let verifyCount = 0
+  let otherCount = 0
+  for (const item of items) {
+    if (item.kind === 'dispatch' || item.kind === 'agent') agentCount += 1
+    else if (item.kind === 'mcp') mcpCount += 1
+    else if (item.kind === 'verify' || item.role === 'verify') verifyCount += 1
+    else if (item.kind === 'tool' && item.role === 'document') docCount += 1
+    else if (item.kind === 'workbook' || item.role === 'workbook') workbookCount += 1
+    else if (item.kind === 'tool' && item.role === 'web') webCount += 1
+    else otherCount += 1
+  }
+
+  const parts: string[] = []
+  if (agentCount > 0) parts.push(`调度 ${agentCount} 个代理`)
+  if (mcpCount > 0) parts.push(`调用 ${mcpCount} 次业务工具`)
+  if (docCount > 0) parts.push(`检索 ${docCount} 次资料`)
+  if (workbookCount > 0) parts.push(`处理 ${workbookCount} 次表格`)
+  if (webCount > 0) parts.push(`执行 ${webCount} 次公开搜索`)
+  if (verifyCount > 0) parts.push(`核验 ${verifyCount} 项结果`)
+  if (parts.length && otherCount > 0) parts.push(`运行 ${otherCount} 项操作`)
+  if (parts.length) return `已${parts.join('，')}`
+  return `已调用 ${items.length} 项工具与代理`
+}
+
+export function groupInterleavedActivities(activities: readonly ConversationActivity[]): InterleavedActivityBlock[] {
+  const blocks: InterleavedActivityBlock[] = []
+  let buffer: ConversationActivity[] = []
+
+  const flush = () => {
+    if (!buffer.length) return
+    const items = buffer
+    buffer = []
+    let status: ActivityStatus = 'completed'
+    let elapsedMs = 0
+    const roleList: AgentRoleId[] = []
+    const roleSet = new Set<AgentRoleId>()
+    for (const item of items) {
+      if (ACTION_STATUS_PRIORITY[item.status] > ACTION_STATUS_PRIORITY[status]) status = item.status
+      elapsedMs += item.elapsed_ms ?? 0
+      const candidates = item.roles?.length ? item.roles : [item.role]
+      for (const role of candidates) {
+        if (!roleSet.has(role) && roleList.length < 4) {
+          roleSet.add(role)
+          roleList.push(role)
+        }
+      }
+    }
+    blocks.push({
+      kind: 'action_group',
+      id: `group:${items[0]!.action_id}`,
+      items,
+      summary: summarizeActionGroup(items),
+      status,
+      elapsedMs,
+      hasActive: items.some(item => item.status === 'started'),
+      hasFailure: items.some(item => item.status === 'failed' || item.status === 'degraded' || item.status === 'cancelled'),
+      roles: roleList,
+    })
+  }
+
+  for (const item of activities) {
+    if (item.kind === 'narration') {
+      flush()
+      blocks.push({ kind: 'narrative', id: `narration:${item.action_id}`, item })
+    } else {
+      // An older history entry can have task IDs without a separate task list.
+      if (buffer.length && buffer[0]!.task_id !== item.task_id) flush()
+      buffer.push(item)
+    }
+  }
+  flush()
+  return blocks
+}

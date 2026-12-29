@@ -31,7 +31,7 @@
 
 **MCP RAG Agent** brings document search, streamed answers and an interactive knowledge graph into one workspace. Start with a browser demo or run the full stack on one machine. You create the administrator, choose the models and control which files each user can search.
 
-**[New on main · Read public pages and PDFs and check a previous answer](#whats-new)** · [Stable release v0.5.2](https://github.com/Wyatt-Happy/mcp-rag-agent/releases/tag/v0.5.2) · [128 GB deployment](docs/DEPLOY_128GB_EN.md)
+**[New on main · Follow each task and check pages and PDFs](#whats-new)** · [Stable release v0.5.2](https://github.com/Wyatt-Happy/mcp-rag-agent/releases/tag/v0.5.2) · [128 GB deployment](docs/DEPLOY_128GB_EN.md)
 
 <a id="preview"></a>
 
@@ -126,7 +126,17 @@ The green **当前启用** (active) badge in the saved embedding models list ide
 
 <a id="whats-new"></a>
 
-## On main · Read public pages and PDFs and check a previous answer
+## On main · Follow each task and check the sources
+
+### See what each step found
+
+> Find the tomato variety in the spring plan, then use the growing guide to work out the latest sowing date.
+
+Progress updates appear alongside the task they describe. While the workspace looks up the variety, consecutive searches share one row. Expand it to see the outcome and duration of each call. The seedling period has its own updates and tool calls, so you can follow how the workspace arrived at the sowing date.
+
+For a single task, progress folds into one row once the answer is on screen and the task has finished successfully. Requests for clarification, lost connections and failed steps stay visible. Reopen a conversation to review each task. The workspace loads any deferred details when you expand a group.
+
+### Read public pages and PDFs and check a previous answer
 
 > Check the botanical garden’s website and its open day PDF. What’s the latest I can get in on Saturday?
 

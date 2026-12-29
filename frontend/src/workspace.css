@@ -645,7 +645,7 @@ input:-webkit-autofill { -webkit-text-fill-color: var(--text); -webkit-box-shado
 .conversation-question + .conversation-question { margin-top: -6px; color: var(--muted); font-size: 13px; }
 .conversation-answer { align-self: flex-start; display: flex; flex-direction: column; align-items: flex-start; width: 100%; min-width: 0; max-width: min(96%, 760px); padding: 0; font-size: 14.5px; line-height: 1.8; }
 .conversation-answer > p, .conversation-answer > .streamed-answer-text, .conversation-answer > .inline-cited-answer, .conversation-task-answer { max-width: 100%; min-width: 0; margin: 0 0 8px; padding: 2px 0; border-radius: 0; background: transparent; font-size: 14.5px; line-height: 1.8; white-space: pre-wrap; box-shadow: none; }
-.conversation-task-answer { width: 100%; padding-top: 12px; border-top: 1px solid color-mix(in srgb, var(--border) 68%, transparent); }
+.conversation-task-answer { width: 100%; margin-top: 16px; padding-top: 4px; border-top: 0; }
 .conversation-answer > p, .conversation-answer .streamed-answer-text { white-space: pre-wrap; }
 .answer-content { overflow-wrap: anywhere; }
 .answer-content > :first-child { margin-top: 0; }
