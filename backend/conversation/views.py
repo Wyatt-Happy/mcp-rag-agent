@@ -100,7 +100,9 @@ def _event_block(event, payload=None):
 
 class _AsyncEventStream:
     """逐事件跨同步ORM边界，关闭与读取串行，避免完整响应缓存。"""
-    def __init__(self, stream, disconnected=None):
+    def __init__(self, stream, disconnected=None, *, actor=None):
+        from documents.workspace import QAQueryTemplate
+        self.qa_template = QAQueryTemplate(actor) if actor is not None else None
         self.stream = stream
         self.lock = Lock()
         self.disconnected = disconnected if disconnected is not None else Event()
@@ -109,6 +111,10 @@ class _AsyncEventStream:
         with self.lock:
             if self.disconnected.is_set():
                 return None
+            if self.qa_template is not None:
+                from documents.workspace import reuse_qa_query
+                with reuse_qa_query(self.qa_template.actor, template=self.qa_template):
+                    return next(self.stream, None)
             return next(self.stream, None)
 
     async def __aiter__(self):
@@ -269,7 +275,7 @@ def stream_answer(request):
             disconnected.wait(min(.5, grace / 3) if grace else 1)
 
     stream_type = _AsyncEventStream if isinstance(request, ASGIRequest) else _SyncEventStream
-    stream = stream_type(events(), disconnected)
+    stream = stream_type(events(), disconnected, actor=request.user)
     response = StreamingHttpResponse(stream, content_type='text/event-stream')
     response['Cache-Control'] = 'private, no-store, no-cache'
     response['X-Accel-Buffering'] = 'no'

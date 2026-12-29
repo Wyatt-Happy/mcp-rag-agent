@@ -319,14 +319,39 @@ docker compose up -d
 docker compose exec -T web python /app/deploy/entry.py status
 ```
 
+<a id="upgrade"></a>
+
+### 升级到当前 main
+
 **升级前**，先记录当前 Git 版本、镜像和配置，在停止写入后完整备份卷及实例密钥。尤其要一起保护 `postgres`、`vectors`、`runtime`、`instance`、`anchors`、`signer`、`db-auth`、`redis-auth` 和 `https`。另行备份自己的模型、解析配置与密钥。不要使用 `down -v`。确认具有可恢复备份后再更新。
+
+沿用现有 Compose 项目名、`COMPOSE_FILE` 和仓库外的配置。在 `main` 分支执行以下命令。Compose 的 `migrate` 服务会先执行 Django 迁移，包括 [0016 独立证据表](../backend/conversation/migrations/0016_evidence_receipt.py)。旧对话不会补写证据摘要，缺少可靠记录时仍需按当前权限查证。
 
 ```bash
 git pull --ff-only
+docker compose config -q
 docker compose build init scanner
 docker compose up -d
 docker compose ps -a
+docker compose logs --tail 30 migrate
 docker compose exec -T web python /app/deploy/entry.py status
 ```
+
+确认 `migrate` 退出码为 0 且 `web` 健康。若迁移失败，先检查第一条错误，保留数据卷。以下只读命令适用于随仓库提供的 PostgreSQL 服务，检查迁移记录、表策略和应用角色，无需读取会话内容。
+
+```bash
+docker compose exec -T database psql -X -v ON_ERROR_STOP=1 -U workspace -d workspace <<'SQL'
+SELECT name FROM django_migrations
+ WHERE app = 'conversation' AND name = '0016_evidence_receipt';
+SELECT relrowsecurity, relforcerowsecurity FROM pg_class
+ WHERE oid = 'public.conversation_evidencereceipt'::regclass;
+SELECT policyname, cmd FROM pg_policies
+ WHERE schemaname = 'public' AND tablename = 'conversation_evidencereceipt'
+ ORDER BY policyname;
+SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user;
+SQL
+```
+
+预期依次看到 `0016_evidence_receipt`、两个 `t`、`evidence_read / SELECT` 与 `evidence_write / INSERT`，最后是两个 `f`。自管数据库请用实际应用角色检查。超级用户和带 `BYPASSRLS` 的角色会绕过 [PostgreSQL 行级安全策略](https://www.postgresql.org/docs/17/ddl-rowsecurity.html)，不应用来运行工作台。这些检查只核对数据库配置，文件问答仍需按第 5、6 步配置模型并核对引用。
 
 若版本涉及数据库迁移，恢复时需要配套的旧代码、镜像和同一时间点的完整备份，避免混用不同实例或不同代次的卷。

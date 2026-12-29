@@ -74,6 +74,14 @@ def sources_available(run, *, user=None):
                     and run.standard_source_contexts == {}):
                 return False
             ids = []
+        elif (run.scope_mode == 'auto' and run.scope_snapshot['state'] == 'selected'
+                and run.source_state == 'empty' and ids == run.source_version_ids == []
+                and run.citations == [] and run.standard_source_contexts == {}
+                and run.applicability_context == {}):
+            # This read already checked the live session, policy and exact QA
+            # scope. Only an explicitly frozen empty set has no standards to
+            # resolve. Unknown, replay-derived or cited sources stay below.
+            return True
         versions = DocumentVersion.objects.filter(
             pk__in=ids, status='searchable', deletion_request__isnull=True,
             document__knowledge_base_id__in=library_ids)
@@ -85,8 +93,9 @@ def sources_available(run, *, user=None):
             if user is None or run.scope_mode != 'auto' and any(
                     not library_read_available(user, library_id) for library_id in library_ids):
                 return False
-            versions = versions.filter(pk__in=visible_file_versions(user, purpose='qa').values('pk'))
-        if versions.count() != len(ids):
+            if ids:
+                versions = versions.filter(pk__in=visible_file_versions(user, purpose='qa').values('pk'))
+        if ids and versions.count() != len(ids):
             return False
         from .standard_context import standard_sources_current
         return standard_sources_current(user or run.conversation.owner, run, ids)

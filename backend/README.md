@@ -36,7 +36,7 @@ python manage.py runserver 127.0.0.1:8000
 
 ## 自己接入模型和工具
 
-若只需要 Python 智能体运行时，可从仓库根目录运行 `python -m pip install ./backend`。导入名为 `agent_runtime`，使用 FastAPI 适配器时改用 `python -m pip install './backend[service]'`。该包只包含工作台使用的 36 个[运行时模块](agent-runtime.lock.json)，不打包网页、Django 业务应用或部署配置。完整工作台仍按上面的 Compose 方式部署。
+若只需要 Python 智能体运行时，可从仓库根目录运行 `python -m pip install ./backend`。导入名为 `agent_runtime`，使用 FastAPI 适配器时改用 `python -m pip install './backend[service]'`。该包只包含工作台使用的 38 个[运行时模块](agent-runtime.lock.json)，不打包网页、Django 业务应用或部署配置。完整工作台仍按上面的 Compose 方式部署。
 
 独立接入[公开网页读取](agent_runtime/web_pages.py)时，运行 `python -m pip install './backend[web]'` 安装 DNS、HTML 和 PDF 解析依赖。宿主负责提供搜索服务和授权检查，在每次读取前确认任务仍在运行、用户仍有权限。完整工作台已包含这些依赖，按[部署指南](../docs/DEPLOY_128GB.md#read-pages)单独启用正文读取。安装依赖不会开启搜索或指定外部服务。
 
@@ -48,6 +48,20 @@ python manage.py runserver 127.0.0.1:8000
 - [MCP stdio 适配器](agent_runtime/mcp.py)接受由宿主预先注册的可信本地程序和只读工具。宿主固定命令、允许的工具名及结果范围，用户输入只作为经校验的工具参数。
 - 若将智能体嵌入独立 ASGI 服务，可按需安装 [requirements-service.txt](../requirements-service.txt)。对外提供服务前应由宿主处理认证、授权和凭据管理。
 
+<a id="verification"></a>
+
+## 多步骤续答、复算与原句定位
+
+**续答。** [进度校验](conversation/continuation.py)将已完成的任务与原问题、执行代次、授权范围和来源绑定。明确停止后再次请求继续，会创建新的一轮。只有在同一会话中核验通过的进度才能沿用。单纯的流式重连继续使用原运行记录。
+
+**复算。** [数量规则](agent_runtime/quantity_rules.py)从题面提取基数、增减量、单价、固定项、门槛与上限。[交付核验](agent_runtime/workspace_verification.py)核对运算数的出处、比较方向和漏答项。复核发现矛盾时，可以用同一批依据修订并再查一次。修订仍未通过时，不用草稿覆盖已交付的分项结果。
+
+**并行复核。** 当工作台使用 `vllm` 接口，且模型主机为 `127.0.0.1`、`::1` 或 `localhost` 时，部分检查可以并行核对算式和条件。两个请求都要经过授权。第二个请求只能提出补查，不能免除第一项检查。其余端点沿用常规复核路径。
+
+**原句定位。** [证据重验](conversation/evidence_reuse.py)只在满足条件的单项文档问答中使用，要求 HTTP 模型端点采用回环 IP。该路径会重新核对授权、文件版本、解析与索引代次，按当前资料编号定位能唯一对应的原句。没有可靠记录时仍按当前权限处理。Compose 中的 `chat` 服务名指向另一个容器，不能把它改成回环地址来开启此功能。
+
+**部署。** 完整工作台需应用 [0016 迁移](conversation/migrations/0016_evidence_receipt.py)。新表仅存所属用户和本轮运行的标识、校验摘要及时间。PostgreSQL 的读写策略要求事务绑定匹配，且对应的已完成对话仍有有效回放记录。SQLite 本地开发不会执行 PostgreSQL 策略。部署和核对方法见[升级指南](../docs/DEPLOY_128GB.md#upgrade)。
+
 ## 长回答与兼容性
 
 v0.5.2 的[多步骤问答](../README.md#multi-step)沿用现有接口和数据库。新建自动问答按目标与前置条件安排任务。每项单独记录进度、工具调用和引用，任务编号在本轮内从 1 开始。接入流式接口时，按 `task_id` 归属事件，按各项自己的引用列表解析编号。未标明任务的进度属于整轮对话，旧记录可以没有任务列表。
@@ -56,7 +70,7 @@ v0.5.2 的[多步骤问答](../README.md#multi-step)沿用现有接口和数据�
 
 在 `main` 上，[任务调度](agent_runtime/workspace_turn.py)把总答复安排在补查和核验之后。单项完成后直接交付。多项任务仅在整轮完成、最后一项由服务端标记 `final_summary: true` 且答复可见、有正文时收起过程。整轮的 `answer` 和 `citations` 对应总答复，各项仍保留自己的引用编号。旧记录没有标记或总答复不可见时，保留当前授权范围内的分项内容。
 
-续答事件和历史记录可带 `anchor_run_id`，指向同一会话中经服务端确认的早先一轮。客户端据此关联中断记录，保留每条用户提问。读取资料前就主动停止时，服务端核对会话归属、权限和取消事件，返回停止状态，不回放原始事件内容。上述字段均无需客户端提交，也无需迁移数据库。
+续答事件和历史记录可带 `anchor_run_id`，指向同一会话中经服务端确认的早先一轮。客户端据此关联中断记录，保留每条用户提问。读取资料前就主动停止时，服务端核对会话归属、权限和取消事件，返回停止状态，不回放原始事件内容。上述字段均无需客户端提交。
 
 v0.5.1 沿用现有问答接口，无需增加必填参数或做数据库迁移。默认 Compose 已开启对话调度。新建的自动问答可在原有授权内补查明确指定的资料，选定项目组不会触发全组逐份扫描。恢复旧对话时仍按原任务的范围和权限核对来源。
 

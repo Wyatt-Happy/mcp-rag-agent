@@ -12,6 +12,7 @@ _PHASES = {
     "reuse": ("orchestrator", 0, 0, "我会重新核对上一轮用到的资料。"),
     "recall": ("orchestrator", 0, 0, "我在核对之前的提问。"),
     "resume": ("orchestrator", 0, 0, "已收到补充，继续处理这一项。"),
+    "continue_work": ("orchestrator", 0, 0, "从上次中断的地方继续。"),
     "followup": ("orchestrator", 0, 0, "根据前面的查询结果，正在补查关联信息。"),
     "mixed": ("orchestrator", 0, 0, "这次需要结合多种来源，我会分别核对。"),
     "evidence": ("document", 1, 1000000, "已核验 {count} 段可引用的原文。"),

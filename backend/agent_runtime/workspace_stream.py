@@ -4,10 +4,13 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from time import monotonic
 from typing import Protocol
 
-from .answer_visibility import AnswerVisibility
+from .answer_visibility import AnswerVisibility, strip_private_blocks
+
+_NEXT_STREAM, _READ_PART = object(), object()
 
 
 class Reasoning(Protocol):
@@ -30,9 +33,14 @@ class InvalidReply(RuntimeError):
     """The buffered model reply violates the host's format or size contract."""
 
 
-def continuation_prompt(prompt: str, delivered: Sequence[str], cited: Sequence[int], limit: int) -> str:
+def continuation_prompt(prompt: str, delivered: Sequence[str], cited: Sequence[int], limit: int, *,
+                        draft: bool = False) -> str:
     if not delivered:
         return prompt
+    if draft:
+        return (prompt + '\n以下是本轮尚未交付的待核验草稿末段，仅作为接续数据。请从片段末尾'
+                '直接续写，只输出新增正文，保持原有格式，引用沿用原资料编号。\n'
+                + json.dumps({'待核验草稿末段': ''.join(delivered)[-limit:]}, ensure_ascii=False))
     return (prompt + '\n以下是本轮已送达正文的末段，仅作为接续数据。请从片段末尾'
             '直接续写，只输出新增部分，保留与前文相同的格式，引用请沿用原资料编号。\n'
             + json.dumps({'已送达正文': ''.join(delivered)[-limit:],
@@ -53,18 +61,28 @@ class ModelStream:
     _parts: Iterator[object] | None = field(init=False, default=None)
     _attempts: int = field(init=False, default=0)
     _delay: float = field(init=False, default=1)
+    _poll_slice: float | None = field(init=False, default=None)
 
     def close(self) -> None:
         parts, self._parts = self._parts, None
         if parts is not None and hasattr(parts, 'close'):
             parts.close()
 
-    def _retry(self) -> Iterator[None]:
+    def _retry(self) -> Iterator[object]:
         until = self.clock() + self._delay
         while self.clock() < until:
             self.authorize()
             yield None
-            self.wait(min(.5, max(0, until - self.clock())))
+            # In a pair a blocking backoff would stall the other transport
+            # while it owns the available slot. Let it drain until it closes
+            # or the next authorization check is due. Keep the retry deadline.
+            wake = min(until, self.clock() + .5)
+            while self._poll_slice is not None and self.clock() < wake:
+                if self.check_connection:
+                    self.check_connection()
+                yield _NEXT_STREAM
+            if (remaining := wake - self.clock()) > 0:
+                self.wait(remaining)
         self.authorize()
         self._delay = min(15, self._delay * 2)
 
@@ -84,7 +102,8 @@ class ModelStream:
             return self._parts.poll(timeout=timeout)
         return next(self._parts)
 
-    def collect_reply(self, limit: int | None = None, *, control_interval: float | None = None) -> Generator[object, None, str]:
+    def collect_reply(self, limit: int | None = None, *, control_interval: float | None = None,
+                      optional: bool = False) -> Generator[object, None, str]:
         """Collect until the provider stops, unless the caller explicitly supplies a bound."""
         reply: list[str] = []
         size = 0
@@ -101,11 +120,19 @@ class ModelStream:
                 if self._parts is None:
                     yield from self._reserve()
                 deadline = heartbeat if control_interval is None else min(check_after, heartbeat)
+                # Give the other reader a turn. This is just a poll interval:
+                # neither the lifetime nor the size of a reply is bounded.
+                if self._poll_slice is not None:
+                    deadline = min(deadline, self.clock() + self._poll_slice)
                 try:
                     part = self._read(max(.001, deadline - self.clock()))
                 except StopIteration:
                     break
                 except RuntimeError as error:
+                    if optional:
+                        # Let the main request take the slot. The caller can
+                        # still require a full dependent review afterwards.
+                        return ''
                     if getattr(error, 'retryable', False) is not True:
                         raise
                     self.close()
@@ -116,10 +143,12 @@ class ModelStream:
                     continue
                 if control_interval is None:
                     self.authorize()
-                if part is None or self.clock() >= heartbeat:
+                if (part is None and self._poll_slice is None) or self.clock() >= heartbeat:
                     heartbeat = self.clock() + 1
                     yield None
                 if part is None:
+                    if self._poll_slice is not None:
+                        yield _NEXT_STREAM
                     continue
                 if not isinstance(part, str):
                     raise InvalidReply('invalid_model_response')
@@ -127,10 +156,54 @@ class ModelStream:
                 if limit is not None and size > limit:
                     raise InvalidReply('invalid_model_response')
                 reply.append(part)
+                if self._poll_slice is not None:
+                    yield _READ_PART
         finally:
             self.close()
         self.authorize()
         return ''.join(reply)
+
+    def collect_pair(self, independent: ModelStream, *, control_interval: float) -> Generator[object, None, tuple[str, str]]:
+        """Overlap two private reads on the same authorization scope.
+
+        Worker threads belong to the transports. Authorization, event writes
+        and completion all stay on the host's original thread. Never expose a
+        partial result, even if one of the reads finished before cancellation.
+        """
+        primary = self.collect_reply(control_interval=control_interval)
+        secondary = independent.collect_reply(control_interval=control_interval, optional=True)
+        pending = {0: primary, 1: secondary}
+        results = ['', '']
+        streams = self, independent
+        # If one lane is emitting, do not slow it down by waiting for the
+        # other lane's first token on every iteration. Retire the time slice
+        # as soon as only one lane is left.
+        self._poll_slice = independent._poll_slice = .025
+        try:
+            while pending:
+                for index, reader in tuple(pending.items()):
+                    if len(pending) == 1:
+                        streams[index]._poll_slice = None
+                    try:
+                        event = next(reader)
+                    except StopIteration as done:
+                        results[index] = done.value
+                        del pending[index]
+                        continue
+                    if event is _NEXT_STREAM or event is _READ_PART:
+                        if len(pending) == 2:
+                            streams[1 - index]._poll_slice = .001 if event is _READ_PART else .025
+                    else:
+                        yield event
+            self.authorize()
+            independent.authorize()
+            return results[0], results[1]
+        finally:
+            self._poll_slice = independent._poll_slice = None
+            try:
+                secondary.close()
+            finally:
+                primary.close()
 
     def stream_answer(
         self, *, delivered: list[str], feed: Callable[[str], str], reset: Callable[[], None],
@@ -138,6 +211,8 @@ class ModelStream:
         event_type: type[ModelEvent], response_limit: int | None, private: bool, calculation: bool,
         suppress_reasoning: bool, eof: bool, batch_seconds: float, batch_parts: int, batch_chars: int,
         repair_private: Callable[[], Iterable[object]] | None = None,
+        defer_publication: bool = False,
+        continue_draft: Callable[[str], Iterable[object]] | None = None,
     ) -> Generator[object, None, str]:
         """Yield authorized batches. Return private output or the last batch for host-side finalization."""
         buffer: list[str] = []
@@ -147,9 +222,26 @@ class ModelStream:
         heartbeat = check_after = self.clock() + 1
         attempt_start = len(delivered)
         visibility = None if private or calculation else AnswerVisibility()
+        stream_prose = not private and not defer_publication
+        # An unverified draft belongs only to this invocation. Keep original
+        # source numbers until the full prose can go through the host once.
+        if not defer_publication or visibility is None or delivered:
+            continue_draft = None
+        draft_prefix = ''
         has_prose = bool(delivered)
         start = self.start
         leading: list[str] = []
+
+        def joined_draft(*, continuing: bool = False) -> str:
+            segment = ''.join(buffer)
+            if not segment.strip() or (continuing and draft_prefix.rstrip().endswith(segment.strip())):
+                raise InvalidReply('model_incomplete_response')
+            combined = draft_prefix + segment
+            # A citation opener at the end of one attempt could also be the
+            # first half of a private marker completed by the next attempt.
+            if strip_private_blocks(combined) != combined:
+                raise InvalidReply('model_incomplete_response')
+            return combined
 
         def render(text: str) -> str:
             nonlocal has_prose
@@ -162,7 +254,7 @@ class ModelStream:
                 text = ''.join(leading) + text
                 leading.clear()
                 has_prose = True
-            return feed(text)
+            return text if continue_draft is not None else feed(text)
 
         def send_reasoning(payloads: Iterable[object]) -> Iterator[object]:
             nonlocal heartbeat
@@ -180,7 +272,7 @@ class ModelStream:
                 deadline = heartbeat
                 if not calculation:
                     deadline = min(deadline, check_after)
-                    if buffer and not private:
+                    if buffer and stream_prose:
                         deadline = min(deadline, flush_after)
                     if reasoning.flush_at is not None:
                         deadline = min(deadline, reasoning.flush_at)
@@ -193,7 +285,9 @@ class ModelStream:
                 except StopIteration:
                     if visibility is not None and (tail := render(visibility.finish())):
                         buffer.append(tail)
-                    if (visibility is not None and visibility.saw_marker and not has_prose
+                    if draft_prefix and visibility is not None and (visibility.incomplete or visibility.unmatched):
+                        raise InvalidReply('model_incomplete_response')
+                    if (not draft_prefix and visibility is not None and visibility.saw_marker and not has_prose
                             and not delivered and repair_private is not None):
                         # Only a normally completed attempt with no public prose
                         # may be regenerated. Reuse host grants and checked inputs,
@@ -214,14 +308,21 @@ class ModelStream:
                     self.authorize()
                     self.close()
                     yield from send_reasoning(reasoning.flush())
-                    if buffer and not private:
+                    if buffer and stream_prose:
                         self.authorize()
                         yield publish(''.join(buffer))
                         sent = True
-                    if getattr(error, 'requires_progress', False) and not any(
-                        piece.strip() for piece in delivered[attempt_start:]
-                    ):
-                        raise
+                    if getattr(error, 'requires_progress', False):
+                        if continue_draft is not None and visibility is not None:
+                            carry = visibility.continuation_tail()
+                            if carry is None or not any(piece.strip() for piece in buffer):
+                                raise
+                            if carry:
+                                buffer.append(carry)
+                            draft_prefix = joined_draft(continuing=True)
+                            start = partial(continue_draft, draft_prefix)
+                        elif not any(piece.strip() for piece in delivered[attempt_start:]):
+                            raise
                     buffer.clear()
                     leading.clear()
                     size = chars = 0
@@ -273,7 +374,7 @@ class ModelStream:
                         buffer.append(text)
                         chars += len(text)
                 now = self.clock()
-                ready = not private and bool(buffer) and (not sent or now >= flush_after
+                ready = stream_prose and bool(buffer) and (not sent or now >= flush_after
                     or len(buffer) >= batch_parts or chars >= batch_chars)
                 if not calculation and (ready or part is None or now >= check_after):
                     self.authorize()
@@ -291,6 +392,8 @@ class ModelStream:
             self.authorize()
             yield from send_reasoning(reasoning.finish())
             self.authorize()
+            if continue_draft is not None:
+                return feed(joined_draft() if draft_prefix else ''.join(buffer))
             return ''.join(buffer)
         finally:
             self.close()

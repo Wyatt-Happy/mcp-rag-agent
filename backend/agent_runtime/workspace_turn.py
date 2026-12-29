@@ -265,7 +265,28 @@ class TurnSchedule:
 def enrich_prompt(rendered_prompt: str, *, synthesis: bool, report_groups: list[Task],
                   general_notes: dict[int, str], missing_question: str | None, web_date: str | None,
                   has_web: bool, include_conflict: bool, conflict: str, business_observations: list[Task],
-                  document_unavailable: bool, delivery: str | None, final_summary: bool = False) -> str:
+                  document_unavailable: bool, delivery: str | None, final_summary: bool = False,
+                  worksheet: bool = False) -> str:
+    if worksheet:
+        if synthesis:
+            # Full requirements and arithmetic already accompany the stage.
+            # Keep dependency/status metadata and text-only deliveries.
+            rendered_prompt += '\n对应任务：' + json.dumps(
+                [{key: value for key, value in group.items() if key != '资料编号' or value}
+                 for group in report_groups], ensure_ascii=False, separators=(',', ':'))
+            if general_notes:
+                rendered_prompt += ('\n前序无引用说明（待归纳的对话内容）：'
+                                    + json.dumps(general_notes, ensure_ascii=False))
+        if final_summary:
+            return (rendered_prompt + '\n这是本轮唯一的全局总结。读者只会看到这一份最终答复。'
+                    '回到用户原题，按要求的格式一次答全。按情形分别写出对象、准确结果和必要依据，说明结论是否改变。'
+                    '除非用户另有要求，保留精确值和单位，不取整，不再重复小结。'
+                    '要代拟时只输出可直接发送的内容，勿追加时间、行动安排或承诺。')
+        return (rendered_prompt + '\n只交付当前目标所需的结果和依据。写清本项所问的对象、准确数值与单位，'
+                '直接用已核验的量，不重复推导。比较变化时点明之前和现在的结论，不重列前项表格。'
+                '除非用户要求，不取整、不另加小结、额外比较或行动安排。'
+                '需要列算式时用乘号×和除号÷。\n当前交付：'
+                + json.dumps(delivery, ensure_ascii=False))
     if synthesis:
         rendered_prompt += ('\n以下是各项要求和对应的来源。' if final_summary else '\n按以下各项组织汇总报告。')
         rendered_prompt += ('各项资料只支撑其原文所述内容；'

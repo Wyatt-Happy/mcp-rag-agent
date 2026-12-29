@@ -319,14 +319,39 @@ docker compose up -d
 docker compose exec -T web python /app/deploy/entry.py status
 ```
 
+<a id="upgrade"></a>
+
+### Upgrade to the current main branch
+
 **Before upgrading**, record your Git revision, images and configuration. Quiesce writes and back up a consistent set of volumes including `postgres`, `vectors`, `runtime`, `instance`, `anchors`, `signer`, `db-auth`, `redis-auth` and `https`. Separately protect your weights, parser configuration and secrets. Avoid `down -v`. Proceed once you have a recoverable backup.
+
+Keep the same Compose project name, `COMPOSE_FILE` and private overrides. Run these commands on `main`. The `migrate` service applies Django migrations, including [0016 for evidence receipts](../backend/conversation/migrations/0016_evidence_receipt.py), before the application starts. Older turns receive no retrospective receipts. The workspace checks current access when it needs to look up the evidence again.
 
 ```bash
 git pull --ff-only
+docker compose config -q
 docker compose build init scanner
 docker compose up -d
 docker compose ps -a
+docker compose logs --tail 30 migrate
 docker compose exec -T web python /app/deploy/entry.py status
 ```
+
+Check that `migrate` exited with code 0 and `web` is healthy. If migration fails, preserve the volumes and inspect the first error. These read-only queries check migration history, table policies and the application role in the bundled PostgreSQL service without reading any conversation content.
+
+```bash
+docker compose exec -T database psql -X -v ON_ERROR_STOP=1 -U workspace -d workspace <<'SQL'
+SELECT name FROM django_migrations
+ WHERE app = 'conversation' AND name = '0016_evidence_receipt';
+SELECT relrowsecurity, relforcerowsecurity FROM pg_class
+ WHERE oid = 'public.conversation_evidencereceipt'::regclass;
+SELECT policyname, cmd FROM pg_policies
+ WHERE schemaname = 'public' AND tablename = 'conversation_evidencereceipt'
+ ORDER BY policyname;
+SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user;
+SQL
+```
+
+Expect `0016_evidence_receipt`, two `t` flags, `evidence_read / SELECT` and `evidence_write / INSERT`, then two `f` flags. For an external database, check the actual application role. Superusers and roles with `BYPASSRLS` bypass [PostgreSQL row security](https://www.postgresql.org/docs/17/ddl-rowsecurity.html), so keep those privileges off the application role. These checks cover database configuration only. Configure your models and check citations in the workspace as described above.
 
 For a rollback involving schema changes, restore the corresponding code, images and a consistent set of volumes from the same point in time.

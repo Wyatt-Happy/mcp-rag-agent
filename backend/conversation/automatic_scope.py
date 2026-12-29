@@ -240,7 +240,7 @@ def run_version_ids(run):
 
 def automatic_scope_available(user, run):
     from .asset_access import current_session_matches
-    from documents.workspace import visible_file_versions
+    from documents.workspace import qa_library_ids, visible_file_versions
     from knowledge_bases.models import KnowledgeBase
     try:
         library_ids = run_library_ids(run)
@@ -261,10 +261,10 @@ def automatic_scope_available(user, run):
          'organization_id': row['project__organization_id'], 'policy_version': row['policy_version']}
             for row in actual] != candidates:
         return False
-    versions = visible_file_versions(user, purpose='qa')
     frozen_ids = run_version_ids(run)
     if frozen_ids is not None:
         from .project_workspaces import definition_versions
+        versions = visible_file_versions(user, purpose='qa')
         selection = run.scope_snapshot['selection']
         for key in ('base_definition', 'request_definition'):
             versions = definition_versions(user, selection[key], versions)
@@ -277,8 +277,7 @@ def automatic_scope_available(user, run):
             return False
         current_ids = {library_id for _, library_id in pairs if library_id in library_ids}
     else:
-        current_ids = set(versions.filter(document__knowledge_base_id__in=library_ids).values_list(
-            'document__knowledge_base_id', flat=True))
+        current_ids = qa_library_ids(user, library_ids)
     return current_ids == set(library_ids)
 
 
@@ -508,7 +507,7 @@ def document_title_candidates(user, library_ids, *, version_ids=None, question, 
 
 
 def route_automatic_scope(user, run, client, *, disconnected=None, question=None, continuation=None,
-                          planned_context=None, skip_retrieval=False, document_version_ids=()):
+                          planned_context=None, skip_retrieval=False, document_version_ids=(), resume_libraries=None):
     from documents.workspace import visible_file_versions
     from model_gateway.gateway import HTTPModelClient, GenerationRequest, stream_generate
     from .services import RunConflict, _check_run_guard
@@ -545,8 +544,13 @@ def route_automatic_scope(user, run, client, *, disconnected=None, question=None
         routing = {'model_revision': 'not_used', 'prompt_version': 'workspace-route-skip/v1',
                    'rule_version': 'workspace-route-rule/v1', 'bounds_version': bounds['version'],
                    'fallback_reason': ''}
-        return _commit_automatic_scope(user, run, library_ids[:bounds['selected_limit']], routing,
-                                       context=context)
+        selected = library_ids[:bounds['selected_limit']]
+        if resume_libraries is not None:
+            if (not context or 'anchor_run_id' not in context or len(resume_libraries) > bounds['selected_limit']
+                    or not set(resume_libraries).issubset(library_ids)):
+                raise RunConflict('access_revoked')
+            selected = list(resume_libraries)
+        return _commit_automatic_scope(user, run, selected, routing, context=context)
 
     version_ids = run_version_ids(run)
     planned_libraries = []

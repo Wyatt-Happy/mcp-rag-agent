@@ -18,7 +18,10 @@ from .answer_generation import REFUSAL
 from .replay import Unreplayable, _authorized_snapshot, _digest, _replay_source, _scope_fingerprint
 from .asset_access import library_read_available, workspace_history_session
 from .automatic_scope import run_library_ids, run_version_ids
-from .business_receipts import business_clarification_projection, business_content_projection, business_hidden_tasks
+from .business_receipts import (
+    BUSINESS_ACTIVITY_EVENTS, BUSINESS_RECEIPT_EVENT, business_clarification_projection,
+    business_content_projection, business_hidden_tasks,
+)
 from .run_artifacts import active_stream_prefix, build_run_artifacts_map, empty_artifacts
 from .turn_tasks import answer_citations, continuation_links, dialogue_enabled, enabled as task_run_enabled, task_snapshot
 
@@ -30,6 +33,12 @@ _RETRY_INTERRUPTION_REASONS = {
     'cancelled': 'user_cancelled',
     'client_disconnected': 'client_disconnected',
 }
+# Only known generation failures can leave a transferable checkpoint. Scope,
+# quota, identity and unknown execution failures are deliberately excluded.
+RETRYABLE_GENERATION_ERRORS = frozenset({
+    'model_unavailable', 'model_upstream_unavailable', 'model_incomplete_response',
+    'model_invalid_response', 'invalid_model_response', 'answer_calculation_invalid',
+})
 _NO_PREVIOUS_QUESTION = '这段对话里没有可回顾的上一条提问。把你想接着聊的问题发给我就可以继续。'
 
 
@@ -398,6 +407,13 @@ def recall_previous_question(user, run):
 
 
 def _retry_interrupted(run):
+    if run.status == ConversationRun.Status.FAILED:
+        from .models import ConversationExecution
+
+        return run.error_code in RETRYABLE_GENERATION_ERRORS and ConversationExecution.objects.filter(
+            run=run, generation=run.concurrency_generation, checkpoint__has_key='stopped_turn').exists()
+    if run.status != ConversationRun.Status.CANCELLED:
+        return False
     reason = _RETRY_INTERRUPTION_REASONS.get(run.error_code)
     return reason is not None and run.events.filter(sequence__lte=run.last_event_sequence,
         event_type='cancelled', payload__reason=reason).exists()
@@ -473,7 +489,7 @@ def continuation_target(user, run):
                 _authorized_snapshot(user, previous.pk)
             except (PermissionError, Unreplayable):
                 return None
-        elif previous.status != ConversationRun.Status.CANCELLED or not _retry_interrupted(previous):
+        elif not _retry_interrupted(previous):
             return None
         _scope(user, run.conversation.knowledge_base_id)
         if previous.question.strip() and owned.filter(pk=previous.pk, content_retired_at__isnull=True,
@@ -544,6 +560,8 @@ def _memory_turn(content, remaining, *, latest):
 @bind_read_service('read')
 def continuation_memory(user, run, *, before_routing=False):
     """模型输入保留最近四轮，长答保留原问、要点节选及首尾。来源失效时整轮丢弃。"""
+    from .continuation import resumed_supplements
+
     parent = Conversation.objects.filter(pk=run.conversation_id, owner=user, deleted_at__isnull=True)
     if not parent.exists():
         raise PermissionError('Conversation not found')
@@ -552,8 +570,10 @@ def continuation_memory(user, run, *, before_routing=False):
     remaining = 6000
     library_ids = run_library_ids(run, require_selected=not before_routing)
     version_ids = run_version_ids(run)
-    for previous in run.conversation.runs.filter(
-            pk__lt=run.pk, status=ConversationRun.Status.COMPLETED).order_by('-pk')[:4]:
+    recent = list(run.conversation.runs.filter(
+        pk__lt=run.pk, status=ConversationRun.Status.COMPLETED).order_by('-pk')[:4])
+    links = continuation_links(recent)
+    for previous in recent:
         if previous.status != ConversationRun.Status.COMPLETED:
             continue
         # Different temporal scopes must not silently donate old conclusions.
@@ -578,19 +598,36 @@ def continuation_memory(user, run, *, before_routing=False):
                 _authorized_snapshot(user, previous.pk)
             except (PermissionError, Unreplayable):
                 continue
-        business_answer = dialogue_enabled(previous) and previous.events.filter(
-            event_type='business_tool', payload__status='ok').exists()
-        content = {'question': previous.question,
+        # A resumed turn records the old selector and any live refresh rather
+        # than issuing another tool event for already completed work. Never
+        # allow that data to re-enter a later prompt as ordinary prose.
+        hidden = business_hidden_tasks(user, previous) if dialogue_enabled(previous) else set()
+        business_answer = bool(hidden) or dialogue_enabled(previous) and previous.events.filter(
+            Q(event_type=BUSINESS_RECEIPT_EVENT)
+            | Q(event_type__in=BUSINESS_ACTIVITY_EVENTS, payload__status='ok')).exists()
+        goal = previous.question
+        supplements = []
+        if anchor := links.get(previous.pk):
+            original = continuation_target(user, previous)
+            if not original or original[0] != anchor['anchor_run_id']:
+                continue
+            # Only the internal history uses the effective goal. History UI
+            # and verbatim recall still show exactly what the user sent.
+            goal = original[1]
+            if None not in hidden:
+                try:
+                    supplements = resumed_supplements(user, previous, original, hidden)
+                except PermissionError:
+                    continue
+        content = {'question': goal,
                    'answer': ('上轮使用过实时业务工具，当前问题需要时重新按权限查询。'
                               if business_answer else previous.answer)}
-        hidden = business_hidden_tasks(user, previous) if dialogue_enabled(previous) else set()
-        supplements = []
         if None not in hidden:
             replies = previous.messages.filter(role=ConversationMessage.Role.USER,
                 clarification_answer__run=previous, clarification_answer__state='answered')
             if hidden:
                 replies = replies.exclude(clarification_answer__task_id__in=hidden)
-            supplements = list(replies.order_by('sequence').values_list('content', flat=True))
+            supplements.extend(replies.order_by('sequence').values_list('content', flat=True))
         replacement = _replacement_goal(previous) if supplements else None
         if replacement and supplements == [replacement]:
             content['question'] = replacement

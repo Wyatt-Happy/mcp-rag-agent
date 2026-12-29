@@ -106,6 +106,13 @@ class AnswerVisibility:
     def incomplete(self) -> bool:
         return bool(self._closing)
 
+    def continuation_tail(self) -> str | None:
+        """Only a lone citation opener is safe to carry at a provider cutoff."""
+        if (self.incomplete or self.unmatched or self._before_close or self._example is not None
+                or self._pending not in ('', '[')):
+            return None
+        return self._pending
+
     def feed(self, part: str) -> str:
         if not part:
             return ''

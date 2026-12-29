@@ -5,9 +5,9 @@
   "files": {
     "__init__.py": "78e866f2af95c14c3284bd820b370a4ab2c00367af709cf966570fa176d39815",
     "answer_review.py": "9a9bf2a70e9b4a040447a8175fb8cb190ec84bb06b9a638737ed47485cb1ee40",
-    "answer_visibility.py": "baf44b016001c921c30cd15e9a34a5b24180c486a1bc1ada5f5b5bc396548036",
+    "answer_visibility.py": "e6f4548ba591e67a9054bccc284eebf322fec444d50b8954b24913f79a7a9e51",
     "auth.py": "8a1abfba5bbada15bf1ee539612124b8286bf209d41d66ad4d779d224c01ed96",
-    "calculation.py": "0f236812ac9c4f4c6ee2322b16f43852d0c827472792b0a0c61271184cf93f0d",
+    "calculation.py": "19a95ed8f855ab287830fb4357fce81a784ce65db9147df842483ed92c24bf73",
     "capabilities.py": "ed99895fcfc562ce62845378b20e7f65c5c0f4e8d816b3019c3437a8c68fec9c",
     "catalog.py": "a74485dfc65479c22cef1cf03c18e9238bc024290adebe5b418d2a64cb5098aa",
     "context_io.py": "b7f59db17c7b0b6bc2dbdad78ce26db7807c2df6e064fa2715ec6c6beee60982",
@@ -16,7 +16,7 @@
     "durable.py": "a2e47f56014beee31fc8e14358ba952656b913d991cbd075a0857bb8c7d7436a",
     "evidence.py": "aaa555d65b2f9e4fe13736e9b1c15f88a9227711650e24b12a216ed47bbe6b74",
     "execution.py": "cbfd985db89d8689e51cb4bf78bc164762a618afc8c210b7728ddd8bde705fa1",
-    "feedback.py": "f16bc794cfa35ddf700d70ab860ef3ccc9e98e9f599a955bac0bcc9ce96fe3a8",
+    "feedback.py": "862142dc879aa4927657236092085049de98051a2c3384d7b95021b8e5e58020",
     "gateway.py": "c1befe063faed1679cc05b62eca49a57d537d0249965071c562d495ef4466e5d",
     "indexing.py": "67582a603732c021677ca3b968aac5e95d4aad081321772661919f48f18e8b85",
     "integrations.py": "4243235aeab01961eb7339df2515bf945eb409cf8e6f003d9b6c6ef22ed19c23",
@@ -24,6 +24,7 @@
     "matrix.py": "4d06822feffb565c85107a3460f0c6ae72dfa42ae87ebf6acb07adcc3f852640",
     "mcp.py": "1781cf2f00cdb0fbc1ebc5fdbfbe92b6879c417efc474ae8f8eb8463666f9f7c",
     "models.py": "f69e22d274eea15b25be3a5e473eab9bdc2ef643ea186a555744dcb4618a5214",
+    "quantity_rules.py": "b8459e3cc69419480a4e576e96760cfe06974a4f7c04125d31ed7821a54c7db4",
     "runtime.py": "02929ab9d8dd6e250b88bc1298dd2a86de8e0f95093c48d1631b5ee61a329a90",
     "service.py": "5dd565483d25628d9c9b4835ae56fdfeff116f9cd811d38848c2e947e0c7f9f3",
     "turn.py": "fbc749a4ae6a37e044bc8be2f37976a4cd8c8ec4bedf937b4d146498d8ae31be",
@@ -32,12 +33,13 @@
     "web_pages.py": "f68f23b6ae5a1775f9402dab6d464c924d934abae000f48f1e498726e96e1a98",
     "web_research.py": "8e9ff9d2553d12e341059b6233ada97c3112a264f049ed630fab3b77f3302511",
     "web_sources.py": "3bc08b17c557e4a5b2c047e6ef43d117c058083683556663b9b8519ebe6b9694",
-    "workspace_answer.py": "962146d7ff6d079e6c534484f565e151bb8945bff9a6f83c73eeb6b86ace98f0",
+    "workspace_answer.py": "41c70e9ac1c0616bb0eb4a8af21f2018e5df25df561f76c5f3eb9dd55c9e0f00",
     "workspace_compare.py": "0a71ff50ce53315c21c1e810cbd745e5dd2390a4e1f9c726b7de29439ceebb5f",
     "workspace_delivery.py": "14ccd49fb0f39c0fed09e3776e619f0a16039fc61fd75c3ee5642f5d9a90f4c4",
     "workspace_graph.py": "1ce45de8441bf05493422c4af7863716a3ebb5bfda56b1c0c7a683245fce0f79",
-    "workspace_plan.py": "8fb9f1028e2e2ddae57412ae178c07b67140fa47a0910038367bc3b0e7b8e2cd",
-    "workspace_stream.py": "7ba83cf5630d32d6e5782c096753c41346677ddac367a10deb82f5b660b9a733",
-    "workspace_turn.py": "87aef620a1df31daa998d53f9e0fcbbe7a6d513400e83720a1a0ef84f1ddf0b3"
+    "workspace_plan.py": "2c4320e405f347c9c3fdb22e20ef27f833ce8a707f83b7086b383607b5ddc449",
+    "workspace_stream.py": "aa773313882a6e215474062ecb16b4343783735b526163de52e5daaefde2e95e",
+    "workspace_turn.py": "909bfc0cb9eb643066fb3822887aebb6190eddfa1e93fde91f5afb46375dcf16",
+    "workspace_verification.py": "78db5a23de10f766aaba94c53d8e9deb4bc2659d821d9bfdd7e749224653d523"
   }
 }

@@ -84,8 +84,9 @@ def retained_execution(initial, grace, execute):
         parent = request_id()
 
         def produce():
+            from documents.workspace import reuse_qa_query
             try:
-                with trace_request(parent), bind_document_reads(user), closing(execute(
+                with trace_request(parent), bind_document_reads(user), reuse_qa_query(user), closing(execute(
                         run_id, user, client=client, disconnected=signal)) as events:
                     for event in events:
                         if disconnected.is_set():

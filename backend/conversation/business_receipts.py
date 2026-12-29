@@ -10,6 +10,8 @@ from .turn_tasks import MAX_TASKS, dialogue_enabled, final_delivery
 
 
 BUSINESS_RECEIPT_EVENT = 'business_receipt'
+SUPPLEMENT_RECEIPT_EVENT = 'supplement_receipt'
+PRIVATE_RECEIPT_EVENTS = ('control_receipt', BUSINESS_RECEIPT_EVENT, SUPPLEMENT_RECEIPT_EVENT)
 BUSINESS_ACTIVITY_EVENTS = ('business_tool', 'business_refresh')
 _SIGNING_SALT = 'conversation.business.receipt/v1'
 _ALL_TASKS = range(1, MAX_TASKS + 1)
@@ -232,7 +234,7 @@ def report_activity(payload, sequence, denied):
 def business_event_payload(user, run, event):
     """Suppress private evidence and apply current rights to the wire payload."""
     kind, payload = event.event_type, event.payload
-    if kind in {BUSINESS_RECEIPT_EVENT, 'activity'}:
+    if kind in PRIVATE_RECEIPT_EVENTS or kind == 'activity':
         return None
     if kind == 'milestone':
         from .run_artifacts import REVOKED_CODES

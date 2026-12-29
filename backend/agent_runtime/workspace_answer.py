@@ -254,7 +254,11 @@ def calculation_prompt(question: str, evidence: str, memory: object = ()) -> str
 
 
 def direct_prompt(question: str, memory: object = (), *, allow_general: bool = True,
-                  assistant: str = "你是知识助手。") -> str:
+                  assistant: str = "你是知识助手。", worksheet: bool = False) -> str:
+    if worksheet and allow_general and not memory:
+        return (assistant + '根据本轮用户给出的条件和经过复算的算式作答。用户原话优先于子任务和前面的表述。'
+                '按要求的语言、语气和格式交付。缺依据的内容说明具体缺口，不编造事实、数字或来源，不加引用编号。'
+                '\n用户消息：' + question)
     history = ('\n最近对话（仅供理解）：' + _history(memory, question) + '\n' + history_review(memory, question)) if memory else ''
     policy = (
         '优先满足用户对受众、语气、语言、格式和篇幅的要求。改写或代拟时直接交付可发送的成品，'

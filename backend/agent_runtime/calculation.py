@@ -27,9 +27,11 @@ class ArithmeticResult:
     value: Decimal
     display: str
     additive: bool
+    intermediates: tuple[Decimal, ...] = ()
 
 
-def evaluate_expression(expression: str, *, check_input: Callable[[Decimal], bool] | None = None) -> ArithmeticResult:
+def evaluate_expression(expression: str, *, check_input: Callable[[Decimal], bool] | None = None,
+                        include_intermediates: bool = False) -> ArithmeticResult:
     expression = expression.translate(TRANSLATION).strip()
     try:
         if not 0 < len(expression) <= 256 or not re.fullmatch(r'[0-9.+*/()\s-]+', expression):
@@ -42,6 +44,7 @@ def evaluate_expression(expression: str, *, check_input: Callable[[Decimal], boo
         tree = ast.parse(expression, mode='eval')
         if sum(1 for _ in ast.walk(tree)) > 64:
             raise ValueError
+        intermediates: list[Decimal] = []
 
         def evaluate(node: ast.AST, depth: int = 0) -> Fraction:
             if depth > 16:
@@ -79,6 +82,10 @@ def evaluate_expression(expression: str, *, check_input: Callable[[Decimal], boo
                 raise ValueError
             if abs(value) > 10**18 or value and abs(value) < Fraction(1, 10**18):
                 raise ValueError
+            if include_intermediates and depth and isinstance(node, ast.BinOp):
+                candidate = Decimal(value.numerator) / Decimal(value.denominator)
+                if Fraction(candidate) == value:
+                    intermediates.append(candidate)
             return value
 
         with localcontext(Context(prec=28, rounding=ROUND_HALF_EVEN, Emin=-100, Emax=100)) as context:
@@ -94,7 +101,8 @@ def evaluate_expression(expression: str, *, check_input: Callable[[Decimal], boo
             number = number.rstrip('0').rstrip('.')
         display = ' '.join(expression.split())
         return ArithmeticResult(value, f'{display} {"≈" if approximate else "="} {number}',
-                                not any(isinstance(node, (ast.Mult, ast.Div)) for node in ast.walk(tree)))
+                                not any(isinstance(node, (ast.Mult, ast.Div)) for node in ast.walk(tree)),
+                                tuple(intermediates))
     except (SyntaxError, ValueError, TypeError, ZeroDivisionError, DecimalException, RecursionError):
         raise RuntimeError('answer_calculation_invalid') from None
 

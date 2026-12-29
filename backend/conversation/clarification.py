@@ -381,6 +381,13 @@ def _qa_checkpoint(run, row, *, recover_execution=False):
         version = data['schema_version']
         if type(data.get('feedback')) is bool:
             fields.add('feedback')
+        if 'inherited' in data:
+            origins = data['inherited']
+            if (not isinstance(origins, dict)
+                    or not set(origins) <= {str(i) for i in range(1, len(tasks) + 1)}
+                    or any(not _positive(source) or source >= run.pk for source in origins.values())):
+                raise ValueError
+            fields.add('inherited')
         if version == 3:
             fields.add('business_cursor')
             cursor = data['business_cursor']
@@ -450,7 +457,7 @@ def _parent_ids(chunks):
 @transaction.atomic
 @bind_read_service('read')
 def pause_for_task_clarification(user, run, task, tasks, effective_question, chunks, history_sources, capture,
-                                 *, feedback=None):
+                                 *, feedback=None, inherited=None):
     from .services import RunConflict, _authorized_run, _require_run_model, _still_allowed
     from .turn_tasks import dialogue_enabled
 
@@ -469,6 +476,8 @@ def pause_for_task_clarification(user, run, task, tasks, effective_question, chu
                   'parents': _parent_ids(chunks), 'capture': capture}
     if type(feedback) is bool:
         checkpoint['feedback'] = feedback
+    if inherited:
+        checkpoint['inherited'] = inherited
     if dialogue_enabled(current):
         checkpoint.update(schema_version=3, business_cursor=current.last_event_sequence)
     row = ConversationClarification(run=current, task_id=task['task_id'], expires_at=timezone.now() + _REPLY_WINDOW,
@@ -546,7 +555,8 @@ def _consumed_receipt(run, row):
                 or row.answered_at is None or row.answered_at >= row.expires_at
                 or _digest(row.receipt) != _digest(_receipt(run, row))
                 or not ConversationMessage.objects.filter(pk=row.answer_message_id, run=run,
-                    conversation_id=run.conversation_id, role='user').exists()):
+                    conversation_id=run.conversation_id, role='user',
+                    **({'content': payload['text']} if not payload['option_ids'] else {})).exists()):
             raise ValueError
     except (ValueError, TypeError, KeyError, RecursionError, UnicodeError):
         raise ClarificationConflict('clarification_checkpoint_invalid') from None
@@ -556,8 +566,11 @@ def _consumed_receipt(run, row):
 def summary_supplements(run, numbers):
     """Recheck each consumed answer before presenting it to the closing generation."""
     result = {}
-    for row in run.clarification_request.filter(state='answered', task_id__in=numbers):
+    for row in run.clarification_request.filter(state='answered', task_id__in=numbers).order_by(
+            'answer_message__sequence'):
         _consumed_receipt(run, row)
+        if row.kind != 'missing_condition' or row.answer_payload['option_ids'] or row.task_id in result:
+            raise ClarificationConflict('clarification_checkpoint_invalid')
         result[row.task_id] = row.answer_payload['text']
     return result
 
@@ -660,6 +673,11 @@ def answer_clarification(user, run_id, request_id, *, expected_revision, option_
                 # deadline elapsed while the request was acquiring its locks.
                 raise ClarificationConflict('clarification_expired')
             _emit(run.pk, 'clarification_answered', receipt, user=user, execution_generation=run.concurrency_generation)
+            if row.task_id:
+                from .continuation import clarified_progress
+                if progress := clarified_progress(run, row):
+                    ConversationExecution.objects.filter(run=run).update(
+                        generation=run.concurrency_generation, checkpoint=progress)
     if failure is not None:
         raise ClarificationConflict(failure)
     return receipt

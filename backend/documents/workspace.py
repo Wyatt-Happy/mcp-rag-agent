@@ -4,7 +4,8 @@ from contextvars import ContextVar
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
-from django.db import transaction
+from django.core.exceptions import EmptyResultSet
+from django.db import connections, transaction
 from django.db.models import BooleanField, Case, Exists, F, OuterRef, PositiveBigIntegerField, Q, Subquery, Value, When
 from django.db.models.functions import Coalesce, Now
 
@@ -92,10 +93,66 @@ def _published(query):
 _QA_QUERY_TEMPLATE = ContextVar('workspace_qa_query_template', default=None)
 
 
+class QAQueryTemplate:
+    """One reader's unevaluated SQL predicates. No rows or authorization decisions."""
+
+    def __init__(self, actor):
+        self.actor = actor
+        self.key = self.query = self.projection = None
+
+    def _base(self):
+        # Keep current_administrator live: a change of role selects a different
+        # predicate. Membership, expiry (SQL Now), revisions, publication,
+        # exclusions and group state remain in every executed query.
+        actor = self.actor
+        revisions = {field: getattr(actor, field) for field in ('pk', '_identity_revision', '_mfa_revision')
+                     if hasattr(actor, field)}
+        if any(type(value) is not int or value < 1 for value in revisions.values()):
+            self.key = self.query = self.projection = None
+            return _visible_file_versions(actor, purpose='qa')
+        administrator = current_administrator(actor)
+        key = (revisions, administrator is not None, settings.LOCAL_MODE)
+        if self.query is None or self.key != key:
+            self.query = _visible_file_versions(actor, purpose='qa', qa_administrator=administrator)
+            self.key = key
+            self.projection = None
+        return self.query
+
+    def clone(self):
+        return self._base().all()
+
+    def _library_ids(self, ids):
+        # Compile just the unconstrained automatic scope's integer projection.
+        # Always refresh the subject first. A change of role/revision replaces
+        # the base and invalidates the statement. Never retain cursor or rows.
+        base = self._base()
+        using = base.db
+        key = (using, tuple(ids))
+        if self.projection is None or self.projection[0] != key:
+            query = base.filter(document__knowledge_base_id__in=ids).order_by().values_list(
+                'document__knowledge_base_id', flat=True).distinct()
+            try:
+                statement = query.query.get_compiler(using=using).as_sql()
+            except EmptyResultSet:
+                return set()
+            self.projection = key, statement
+        # Use Django's cursor on this transaction, including its live query
+        # budget and cancellation wrappers. All values stay bound parameters.
+        with connections[using].cursor() as cursor:
+            cursor.execute(*self.projection[1])
+            return {row[0] for row in cursor}
+
+
 @contextmanager
-def reuse_qa_query(actor):
-    """Reuse ORM construction within one check, never its database results."""
-    token = _QA_QUERY_TEMPLATE.set([actor, None])
+def reuse_qa_query(actor, *, template=None):
+    """Bind only while a reader owns control. Do not hold a token across SSE yields."""
+    current = _QA_QUERY_TEMPLATE.get()
+    if template is None and current is not None and current.actor is actor:
+        yield
+        return
+    if template is not None and template.actor is not actor:
+        raise ValueError('QA query subject changed')
+    token = _QA_QUERY_TEMPLATE.set(template or QAQueryTemplate(actor))
     try:
         yield
     finally:
@@ -104,21 +161,29 @@ def reuse_qa_query(actor):
 
 def visible_file_versions(actor, *, purpose='browse'):
     template = _QA_QUERY_TEMPLATE.get()
-    if purpose == 'qa' and template is not None and template[0] is actor and _available():
-        if template[1] is None:
-            template[1] = _visible_file_versions(actor, purpose=purpose)
-        # all() clears any result cache. Every caller still executes the full
-        # current identity, role, grant, exclusion and publication predicates.
-        return template[1].all()
+    if (purpose == 'qa' and template is not None and template.actor is actor
+            and _available() and isinstance(actor, get_user_model())):
+        return template.clone()
     return _visible_file_versions(actor, purpose=purpose)
 
 
-def _visible_file_versions(actor, *, purpose='browse'):
+def qa_library_ids(actor, ids):
+    """Live library coverage for automatic turns without a project selection."""
+    template = _QA_QUERY_TEMPLATE.get()
+    if (template is not None and template.actor is actor and _available()
+            and isinstance(actor, get_user_model()) and ids and all(type(i) is int and i > 0 for i in ids)):
+        return template._library_ids(ids)
+    return set(visible_file_versions(actor, purpose='qa').filter(
+        document__knowledge_base_id__in=ids).values_list('document__knowledge_base_id', flat=True))
+
+
+def _visible_file_versions(actor, *, purpose='browse', qa_administrator=...):
     if (not _available() or purpose not in {'browse', 'qa', 'manage'}
             or not isinstance(actor, get_user_model())):
         return DocumentVersion.objects.none()
     subjects = _subjects(actor)
-    administrator = current_administrator(actor)
+    administrator = (qa_administrator if purpose == 'qa' and qa_administrator is not ...
+                     else current_administrator(actor))
     query = DocumentVersion.objects.filter(Exists(subjects)).filter(
         ~Exists(KnowledgeBase.objects.filter(recovery_authorization_pending=True)))
     if purpose == 'manage':

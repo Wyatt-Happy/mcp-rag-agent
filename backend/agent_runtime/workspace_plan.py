@@ -38,9 +38,11 @@ def staged_prompt(question: str, memory: Sequence[Turn], *, web: bool, previous_
     """Describe decisions, not an example workflow or a target number of tasks."""
     lines = [
         ('识别本轮真正需要完成的任务。只返回紧凑单行JSON计划，勿解题。conversation_action默认answer_current。'
-        '从用户要的最终结果反推必须先知道什么。即使用户只问了一句话，也要主动识别可分别核验的结果、'
-        '不同对象和前置依赖。按依赖顺序放入tasks，任务数由问题决定。'
+        '按所需结论划分任务，识别可分别交付的子问题和前置依赖，按依赖顺序放入tasks，任务数由问题决定。'
         '简单目标一项即可，单项独立问题的question直接用原话。排版、措辞、引用格式不拆项。'),
+        ('对用户已给足数据的直接问题，按要作出的判断来拆。分别评估不同条件时，每项只处理一种情形，'
+         '这一项包含相关对象的计算和比较，不重复拆出中间运算。需要不同来源或工具时仍要分别取证。'
+         '依赖前面结果撰写的成品须填depends_on。title只描述目标，不预填数值或结论。'),
         ('每项含title、question、intent。question只写本项交付和必要数据，保留版本、时间、单位和否定。'
         '多项时original_span逐字摘本项原话。独立求证不填depends_on，'
         '只有必须使用前面结果才能得出的比较、判断或汇总才填depends_on（所需前项序号，从1起）。'

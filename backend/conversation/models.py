@@ -218,6 +218,17 @@ class StreamEvent(models.Model):
             fields=['run', 'sequence'], name='stream_event_sequence_unique')]
 
 
+class EvidenceReceipt(models.Model):
+    """Private evidence identity for a completed turn. No content or grants."""
+
+    # PostgreSQL enforces physical cascades without exposing a DELETE policy.
+    run = models.OneToOneField(ConversationRun, on_delete=models.CASCADE, db_constraint=False,
+                               primary_key=True, related_name='+')
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, db_constraint=False, related_name='+')
+    digest = models.CharField(max_length=64)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
 class RunReplay(models.Model):
     """终态运行的不可变元数据；不包含正文、网络地址或凭证。"""
 

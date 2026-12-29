@@ -14,7 +14,7 @@ ENTRYPOINTS = {
     "__init__", "capabilities", "catalog", "dispatch", "evidence", "execution", "feedback",
     "indexing", "mcp", "service", "web", "web_research", "web_document", "workspace_answer", "workspace_graph",
     "workspace_plan", "workspace_turn", "workspace_compare", "workspace_stream",
-    "workspace_delivery",
+    "workspace_delivery", "workspace_verification", "quantity_rules",
 }
 
 # Includes functions re-exported through the conversation and agent modules.
@@ -23,6 +23,10 @@ HOST_CALLS = {
     "workspace_graph": ("run_understanding_graph", "run_task_graph", "missing_versions"),
     "workspace_turn": ("enrich_prompt", "final_goal", "reserve_summary", "summary_inputs"),
     "workspace_delivery": ("stage_inputs", "review_prompt", "next_step"),
+    "quantity_rules": ("relation_question", "relation_operations", "relation_issues", "checked_unit_rate"),
+    "workspace_verification": ("calculation_question", "checked_operations", "checked_reference", "stage_context",
+                               "audit_issues", "audit_question", "revision_question", "present_equations",
+                               "continuation_choice", "continuation_question"),
     "workspace_stream": ("continuation_prompt",),
     "workspace_answer": ("intent_prompt", "parse_intent", "mixed_answer_prompt", "claims_for",
                          "retain_verified_measurements"),

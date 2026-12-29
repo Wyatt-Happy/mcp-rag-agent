@@ -186,8 +186,8 @@ def cited_prompt(question, chunks, memory=(), web=(), *, record=None, citations=
                                 allow_uncited=allow_uncited, assistant=_ASSISTANT, final_summary=final_summary)
 
 
-def direct_prompt(question, memory=(), *, allow_general=False):
-    return answers.direct_prompt(question, memory, allow_general=allow_general, assistant=_ASSISTANT)
+def direct_prompt(question, memory=(), *, allow_general=False, worksheet=False):
+    return answers.direct_prompt(question, memory, allow_general=allow_general, assistant=_ASSISTANT, worksheet=worksheet)
 
 
 def render_mixed_answer(raw, chunks, web=(), *, record=None, business=True, excerpts_only=False):

@@ -31,7 +31,7 @@
 
 **MCP RAG Agent** brings document search, streamed answers and an interactive knowledge graph into one workspace. Start with a browser demo or run the full stack on one machine. You create the administrator, choose the models and control which files each user can search.
 
-**[New on main · One answer across tasks and a clearer way to resume](#whats-new)** · [Stable release v0.5.2](https://github.com/Wyatt-Happy/mcp-rag-agent/releases/tag/v0.5.2) · [128 GB deployment](docs/DEPLOY_128GB_EN.md)
+**[New on main · Resume interrupted work, check calculations and trace quotes](#whats-new)** · [Stable release v0.5.2](https://github.com/Wyatt-Happy/mcp-rag-agent/releases/tag/v0.5.2) · [128 GB deployment](docs/DEPLOY_128GB_EN.md)
 
 <a id="preview"></a>
 
@@ -126,7 +126,22 @@ The green **当前启用** (active) badge in the saved embedding models list ide
 
 <a id="whats-new"></a>
 
-## On main · Read the answer first, then explore the steps
+## On main · Resume a task and check the numbers and sources
+
+> **Upgrading an existing installation?** Back up first, then apply [`conversation.0016_evidence_receipt`](backend/conversation/migrations/0016_evidence_receipt.py). Compose runs migrations on a fresh install. See the [upgrade guide](docs/DEPLOY_128GB_EN.md#upgrade) to verify an existing deployment. The browser demo still uses simulated conversations.
+
+### When does one fewer box change the cheaper option?
+
+> We need 120 boxes of seeds and have 20 in stock. A charges ¥6 per box plus a flat ¥40. B charges ¥7 per box and discounts the entire order by 10% at 100 boxes or more. With a ¥700 budget, compare totals, savings and money left. What if we need only 119 boxes?
+
+The discount depends on **how many boxes we buy**. One fewer box reverses the result.
+
+| Needed | To buy | Total for A | Total for B | Cheaper option and budget left |
+| --- | --- | --- | --- | --- |
+| 120 | 100 | 100 × 6 + 40 = ¥640 | 100 × 7 × 0.9 = ¥630 | B saves ¥10, leaving ¥70 |
+| 119 | 99 | 99 × 6 + 40 = ¥634 | 99 × 7 = ¥693 | A saves ¥59, leaving ¥66 |
+
+These are hand-calculated reference values. The workspace checks the role of each number, its unit and the conditions that apply, then evaluates supported expressions in code. Before sending a combined answer, it checks the individual results, the direction of the comparison and whether it addressed the whole question. Ambiguous rules or conflicting units need further verification. The dedicated quantity and rate parser recognizes Chinese phrasing. See the [original example](README.md#whats-new) for the Chinese prompt.
 
 ### One answer for a multi-step question
 
@@ -136,9 +151,17 @@ The workspace looks up the variety and seedling period, checks the results again
 
 **Check the sources with “查看过程” (View steps).** Each step keeps its own progress updates, answer and citations. Expand a group of consecutive tool calls to see the outcome and duration of each call. A `[1]` in the final answer and a `[1]` in an earlier step can point to different sources. When you reopen a conversation, deferred details load as you expand the steps.
 
-**Pick up an interrupted question.** If you lose the connection after the variety lookup, try “Continue working out the sowing date” in the same conversation. Once the follow-up succeeds, “查看完整过程” (View all steps) shows both parts together. Your questions and clarifications stay visible. Unrelated turns keep their own history.
+**Pick up an interrupted question.** If you stop after the variety lookup, ask “Continue the previous task” in the same conversation. The workspace checks the signed progress record, current permissions and sources before resuming unfinished steps. Ask to start over to repeat the task. Change the transplant date and the workspace plans around the new condition. “查看完整过程” (View all steps) shows the linked work together and keeps your questions and clarifications visible.
 
 The workspace shows where a task paused, failed or needs your input. If an older or incomplete turn has no visible final answer, you can still read the individual results you have permission to see. Stopping before retrieval finds any sources also leaves a visible cancellation status.
+
+### Ask for the exact sentence in the guide
+
+> Which sentence in the guide gives the seedling period?
+
+The workspace checks current access, the file version, the parse result and the index generation. When an earlier citation uniquely matches the current evidence, the answer can quote the complete sentence or table row using this turn's citation numbers. Older turns without a reliable record use the usual authorized lookup. Sources you can no longer access are excluded from new answers.
+
+**Deployment scope.** Some parallel checks require a vLLM endpoint on the backend's loopback interface. Quote matching has a separate requirement for a loopback IP and a verifiable single-task document answer. A model reached by a Compose service name does not meet these conditions, even on the same physical host. See the [backend notes](backend/README.md#verification).
 
 ### Read public pages and PDFs and check a previous answer
 
@@ -168,7 +191,7 @@ These changes are on `main`, alongside [multi-step answers from v0.5.2](#multi-s
 
 Ask just “Which variety did we choose?” and a successfully completed single answer folds its progress into an expandable summary. Older conversations remain readable. Previewing a citation still requires current access to the source.
 
-To try this example, use the [full workspace](docs/DEPLOY_128GB_EN.md) with your own models and documents. The browser demo uses simulated conversations. Upgrading from v0.5.1 requires no database migration. Update the frontend and backend together.
+To try this example, use the [full workspace](docs/DEPLOY_128GB_EN.md) with your own models and documents. The browser demo uses simulated conversations. The v0.5.1 to v0.5.2 upgrade required no schema changes. The current `main` branch requires the migration in the [upgrade guide](docs/DEPLOY_128GB_EN.md#upgrade).
 
 ## v0.5.1 · More natural replies and better source checks
 
