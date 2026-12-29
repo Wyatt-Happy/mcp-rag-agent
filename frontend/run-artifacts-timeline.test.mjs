@@ -293,6 +293,30 @@ test('multiple tasks group by actual title and fold completed work', async t => 
 const report = (seq, extra = {}) => ({ action_id: `report:${seq}`, kind: 'narration', role: 'orchestrator',
   label: `阶段-${seq}`, status: 'completed', ...extra })
 
+function assertInline(view) {
+  assert.equal(findClass(view, 'timeline-header'), undefined)
+  const shell = findClass(view, 'timeline-inline-shell')
+  assert.ok(shell?.props.id)
+  assert.equal(shell.props['data-expanded'], true)
+  assert.equal(shell.props['aria-hidden'], undefined)
+  assert.equal(Boolean(shell.props.inert), false)
+  assert.ok(findClass(view, 'stream-narrator'))
+}
+
+function assertGroup(view, expanded, name = 'stream-action-group') {
+  const nodes = vnodeNodes(findClass(view, name))
+  const button = nodes.find(node => elementHasClass(node, 'stream-action-group-toggle'))
+  const panel = nodes.find(node => elementHasClass(node, 'stream-action-group-grid'))
+  assert.equal(button?.type, 'button')
+  assert.ok(panel?.props.id)
+  assert.equal(button.props['aria-controls'], panel.props.id)
+  assert.equal(button.props['aria-expanded'], expanded)
+  assert.equal(panel.props['data-open'], expanded)
+  assert.equal(panel.props['aria-hidden'], !expanded)
+  assert.equal(Boolean(panel.props.inert), !expanded)
+  return button
+}
+
 test('business only intent uses a completed MCP receipt, never a narrator, an unrelated task or mixed sources', async t => {
   const receipt = businessToolToActivity({ task_id: 1, tool: 'assets.lookup', status: 'ok' }, 5)
   const direct = { ...finished('intent', 12), result: 'direct' }
@@ -333,7 +357,8 @@ test('each task keeps its tool events and reports in order, separate from global
       businessToolToActivity({ task_id: 1, tool: 'assets.lookup', status: 'ok' }, 4),
       report(5, { task_id: 1, status: 'degraded', role: 'verify' })],
   })
-  assertExpanded(view, true)
+  assertInline(view)
+  assertGroup(view, true)
   const streams = () => view.nodes().filter(node => elementHasClass(node, 'stream-activities'))
   assert.equal(streams().length, 3)
   assert.equal(vnodeText(streams()[0]).trim(), '阶段-3')
@@ -347,14 +372,23 @@ test('each task keeps its tool events and reports in order, separate from global
   view.props.runStatus = 'completed'
   await nextTick()
   await view.tick(5000)
-  assertExpanded(view, true)
-  assert.match(vnodeText(findClass(view, 'timeline-title')), /已完成.*3 条阶段汇报/)
-  await toggle(view)
+  assertInline(view)
+  assert.match(vnodeText(findClass(view, 'ws-sr-only')), /已完成.*3 条阶段汇报/)
+  assertGroup(view, false).props.onClick()
+  await nextTick()
+  assertGroup(view, true)
+  const tasks = () => view.nodes().filter(node => elementHasClass(node, 'timeline-task-toggle'))
+  tasks()[0].props.onClick()
   view.props.activities.push(report(6))
   await nextTick()
-  assertExpanded(view, false)
-  await toggle(view)
-  assertExpanded(view, true)
+  assert.deepEqual(tasks().map(node => node.props['aria-expanded']), [false, true])
+  assert.match(vnodeText(streams()[0]), /阶段-3.*阶段-6/s)
+  assert.doesNotMatch(vnodeText(streams()[1]), /阶段-6/)
+  assert.equal(vnodeText(streams()[2]).trim(), '阶段-2')
+  tasks()[0].props.onClick()
+  await nextTick()
+  assert.deepEqual(tasks().map(node => node.props['aria-expanded']), [true, true])
+  assertGroup(view, true)
 })
 
 test('each task title appears separately from the report and model details stay collapsed', async t => {
@@ -373,16 +407,36 @@ test('each task title appears separately from the report and model details stay 
 
 test('successful single answers fold narration and retain tool activity, incomplete ones stay open', async t => {
   const receipt = businessToolToActivity({ task_id: 1, tool: 'assets.lookup', status: 'ok' }, 2)
-  const view = await mount(t, { historical: true, runStatus: 'completed', reduceMotion: true,
+  const view = await mount(t, { historical: true, runStatus: 'completed', hasAnswer: true, reduceMotion: true,
     activities: [report(1, { task_id: 1 }), receipt, report(3, { task_id: 1, role: 'verify' }),
       report(4, { task_id: 1 })] })
   assertExpanded(view, false)
   assert.match(view.text(), /已完成 · 1 项/)
   assert.match(view.text(), /assets\.lookup.*阶段-3/s)
   assert.doesNotMatch(view.text(), /阶段-[14]/)
+  view.props.hasAnswer = false
+  await nextTick()
+  assertInline(view)
+  assert.match(view.text(), /阶段-1.*assets\.lookup.*阶段-3.*阶段-4/s)
+  view.props.hasAnswer = true
+  view.props.steps = [{ ...finished('web_search', 12, 1), result: 'failed' }]
+  await nextTick()
+  assertInline(view)
+  assertGroup(view, true, 'stream-step-group')
+  assert.match(view.text(), /未取得网页结果/)
+  view.props.steps = [{ ...finished('web_search', 12, 1), result: 'ok' }]
+  await nextTick()
+  assertExpanded(view, false)
+  // A completed section inside a longer answer still needs its own reports.
+  view.props.tasks = [{ task_id: 1, title: '第一项', status: 'completed' }]
+  await nextTick()
+  assertInline(view)
+  view.props.tasks = []
+  await nextTick()
+  assertExpanded(view, false)
   view.props.activities.push(report(5, { task_id: 1, status: 'degraded' }))
   await nextTick()
-  assertExpanded(view, true)
+  assertInline(view)
   assert.match(view.text(), /阶段-1.*阶段-5/s)
 })
 
@@ -394,23 +448,51 @@ test('a late report cancels the ordinary handoff timer and stays visible on repl
   view.props.activities = [report(7)]
   await nextTick()
   await view.tick(1000)
+  assertInline(view)
+  assert.equal(findClass(view, 'stream-activities').props['aria-live'], 'polite')
+  assertGroup(view, true, 'stream-step-group')
+  view.props.runStatus = 'disconnected'
+  await nextTick()
   assertExpanded(view, true)
+  assert.equal(vnodeText(findClass(view, 'timeline-title')), '等待恢复问答')
+  view.props.runStatus = 'failed'
+  await nextTick()
+  assertExpanded(view, true)
+  assert.equal(vnodeText(findClass(view, 'timeline-title')), '问答未完成')
   view.props.runStatus = 'completed'
   view.props.historical = true
   view.props.reduceMotion = true
+  view.props.steps = [finished('answer_generation', 1000)]
   await nextTick()
-  assertExpanded(view, true)
+  assertInline(view)
+  assert.equal(findClass(view, 'stream-activities').props['aria-live'], 'off')
+  assert.equal(vnodeText(findClass(view, 'stream-narrator')), '阶段-7')
+  assertGroup(view, false, 'stream-step-group')
 })
 
-test('replayed reports are open, render only the public label and can be collapsed', async t => {
+test('replay keeps public labels inline and fetches details only when a tool group opens', async t => {
+  let loads = 0
   const view = await mount(t, { historical: true, runStatus: 'completed', reduceMotion: true,
-    activities: [report(1, { label: '<b>进度</b>', reasoning: '私密思维' })] })
-  assertExpanded(view, true)
+    reasoningDeferred: true, onLoadReasoning: () => { loads += 1 },
+    activities: [report(1, { label: '<b>进度</b>', reasoning: '私密思维' }),
+      businessToolToActivity({ task_id: 1, tool: 'assets.lookup', status: 'ok' }, 2)] })
+  assertInline(view)
   assert.match(view.text(), /<b>进度<\/b>/)
   assert.doesNotMatch(view.text(), /私密思维/)
   assert.equal(view.nodes().some(node => node.type === 'b'), false)
-  await toggle(view)
-  assertExpanded(view, false)
+  assert.equal(loads, 0)
+  assertGroup(view, false).props.onClick()
+  await nextTick()
+  assert.equal(loads, 1)
+  assert.match(view.text(), /assets\.lookup/)
+  assert.doesNotMatch(view.text(), /私密思维/)
+  assert.equal(view.nodes().some(node => node.type === 'b'), false)
+  assertGroup(view, true).props.onClick()
+  await nextTick()
+  assertGroup(view, false)
+  assert.equal(loads, 1)
+  assertInline(view)
+  assert.equal(vnodeText(findClass(view, 'stream-narrator')), '<b>进度</b>')
 })
 
 test('history checks ownership against the available plan and accepts legacy snapshots without one', () => {
@@ -461,7 +543,10 @@ test('dynamic narration, parallel dispatch, nested hop activities and on-demand 
       { action_id: 'a2', parent_action_id: 'a1', kind: 'mcp', role: 'mcp', label: '线索二跳查询设备 A-17', detail: '逾期 4 天', status: 'degraded', elapsed_ms: 600 },
     ],
   })
-  assertExpanded(view, true)
+  assertInline(view)
+  assert.equal(view.nodes().filter(node => elementHasClass(node, 'stream-action-group')).length, 1)
+  assert.match(vnodeText(assertGroup(view, true)), /调度 1 个代理.*调用 2 次业务工具.*含提示/s)
+  assert.equal(findClass(view, 'stream-action-group').props['data-state'], 'degraded')
   const body = view.text()
   assert.match(body, /我将同时查询工单与巡检规则/)
   assert.match(body, /业务 MCP、文档取证 并行开始工作/)
@@ -469,12 +554,20 @@ test('dynamic narration, parallel dispatch, nested hop activities and on-demand 
   assert.equal(view.nodes().some(node => node.type === 'script'), false)
   assert.ok(view.nodes().some(node => String(node.props?.class ?? '').includes('is-hop')))
 
+  view.props.runStatus = 'completed'
+  await nextTick()
+  assertGroup(view, true).props.onClick()
+  await nextTick()
+  assertGroup(view, false).props.onClick()
+  await nextTick()
+  assertGroup(view, true)
   const rowButton = view.nodes().find(node => node.type === 'button' && String(node.props?.class ?? '').includes('stream-activity-row'))
   assert.equal(rowButton.props['aria-expanded'], false)
   rowButton.props.onClick()
   await nextTick()
   assert.equal(view.nodes().find(node => node.type === 'button' && String(node.props?.class ?? '').includes('stream-activity-row')).props['aria-expanded'], true)
   assert.match(view.text(), /<script>evil\(\)<\/script> 局部推理说明/)
+  assert.equal(view.nodes().some(node => node.type === 'script'), false)
 })
 
 test('business_tool and business_refresh guards validate strictly and convert to activities', () => {
