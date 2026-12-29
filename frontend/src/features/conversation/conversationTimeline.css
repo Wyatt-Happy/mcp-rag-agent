@@ -305,6 +305,7 @@
 .execution-timeline[data-interleaved="true"] .stream-narrator {
   margin: 6px 0 4px;
   padding: 0 2px;
+  overflow-wrap: anywhere;
   color: color-mix(in srgb, var(--text) 76%, var(--muted));
   font-size: 13.5px;
   line-height: 1.7;
@@ -414,8 +415,9 @@
 
 .stream-action-group-summary {
   min-width: 0;
-  white-space: normal;
-  overflow-wrap: anywhere;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .stream-action-group[data-state="started"] .stream-action-group-summary,
 .stream-step-group[data-state="started"] .stream-action-group-summary {
