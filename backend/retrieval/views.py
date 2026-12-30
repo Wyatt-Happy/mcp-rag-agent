@@ -23,7 +23,8 @@ def index_configuration(request):
     try:
         if request.method == 'GET':
             library_id = int(request.query_params.get('knowledge_base_id', ''))
-            return Response(index_status(request.user, library_id))
+            result = index_status(request.user, library_id)
+            return Response(result, status=503 if result.get('error') else 200)
         if not isinstance(request.data, dict) or set(request.data) != {'knowledge_base_id', 'expected_generation'}:
             raise ValueError('Invalid index request')
         succeeded, result = rebuild_index(request.user, request.data['knowledge_base_id'], request.data['expected_generation'])
