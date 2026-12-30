@@ -2896,7 +2896,8 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
             if recalled_answer is not None:
                 rendered_prompt = ''
             elif inventory:
-                from .file_inventory import checked_summaries, description_batches, render_batch, repair_request
+                from .file_inventory import (checked_summaries, description_batches,
+                                             render_batch, repair_batches, repair_request)
                 batches = list(description_batches(task_question, chunks, text_configuration, memory=active_memory))
                 rendered_prompt = json.dumps([prompt for prompt, _ in batches], ensure_ascii=False)
             elif prepared is None:
@@ -3065,18 +3066,27 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                               else '当前问答范围内没有可检索的文件。')
                     defer_answer = True
                 else:
-                    def require_inventory():
-                        if not running(user, run_id, library_ids, disconnected=disconnected, chunks=guarded_sources):
+                    def require_inventory(batch_sources=None):
+                        checked = guarded_sources if batch_sources is None else batch_sources
+                        if not running(user, run_id, library_ids, disconnected=disconnected, chunks=checked):
                             raise RunConflict('cancelled_or_access_revoked')
                         check_business()
 
-                    def inventory_reply(prompt, schema):
+                    def batch_guarded_sources(keys):
+                        selected = [chunks[int(key) - 1] for key in keys]
+                        return [*selected, *history_sources]
+
+                    def inventory_stream(prompt, constraint, batch_sources):
+                        guard_fn = lambda: require_inventory(batch_sources)
+                        return ModelStream(
+                            lambda: _client_parts(client, prompt, None, json_schema=constraint),
+                            guard_fn, interrupt.wait, monotonic, check_connection=check_connection)
+
+                    def inventory_reply(prompt, schema, batch_sources):
                         nonlocal model_parts
                         for constraint in (schema, None):
-                            require_inventory()
-                            model_parts = ModelStream(
-                                lambda: _client_parts(client, prompt, None, json_schema=constraint),
-                                require_inventory, interrupt.wait, monotonic, check_connection=check_connection)
+                            require_inventory(batch_sources)
+                            model_parts = inventory_stream(prompt, constraint, batch_sources)
                             try:
                                 raw = yield from model_parts.collect_reply(
                                     control_interval=CONTROL_AUTHORIZATION_INTERVAL)
@@ -3087,6 +3097,30 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                                 return checked_summaries(raw, schema, chunks)
                             finally:
                                 model_parts = None
+
+                    def inventory_pair_replies(first_batch, second_batch):
+                        """Overlap two consecutive batches on one host thread for APC & latency."""
+                        nonlocal model_parts
+                        (prompt_a, schema_a), (prompt_b, schema_b) = first_batch, second_batch
+                        sources_a = batch_guarded_sources(schema_a['required'])
+                        sources_b = batch_guarded_sources(schema_b['required'])
+                        require_inventory([*sources_a, *sources_b])
+                        stream_a = inventory_stream(prompt_a, schema_a, sources_a)
+                        stream_b = inventory_stream(prompt_b, schema_b, sources_b)
+                        model_parts = stream_a
+                        try:
+                            raw_a, raw_b = yield from stream_a.collect_pair(
+                                stream_b, control_interval=CONTROL_AUTHORIZATION_INTERVAL)
+                        except (RunConflict, RunInterrupted, OperationalError):
+                            raise
+                        except RuntimeError:
+                            # Fall back to single-batch execution (handles schema-reject fallback cleanly).
+                            return None, None
+                        finally:
+                            model_parts = None
+                        res_a = checked_summaries(raw_a, schema_a, chunks)
+                        res_b = checked_summaries(raw_b, schema_b, chunks) if raw_b else None
+                        return res_a, res_b
 
                     if len(tasks) == 1 and hasattr(disconnected, 'answer_started'):
                         disconnected.answer_started()
@@ -3099,19 +3133,43 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                     if len(delivered) != len(receipt['sequences']) or any(p.get('task_id') != task_id for p in delivered):
                         raise RunConflict('resume_unavailable')
                     answer_parts = [item['text'] for item in delivered]
+                    # Full scope check once before entering per-batch O(batch) checks.
+                    require_inventory()
+                    allow_parallel_batches = (
+                        getattr(settings, 'MCP_RAG_INVENTORY_PARALLEL_BATCHES', True)
+                        and local_controls()
+                    )
+                    prefetched = {}
                     for number, (prompt, schema) in enumerate(batches):
                         if number < len(delivered):
                             continue
                         if number == 0:
                             yield emit('model_budget', {'purpose': 'answer', 'task_id': task_id,
                                                        'accounting_tokens': accounting_tokens})
-                        summaries = yield from inventory_reply(prompt, schema)
+                        batch_sources = batch_guarded_sources(schema['required'])
+                        if number in prefetched:
+                            summaries = prefetched.pop(number)
+                            if summaries is None:
+                                summaries = yield from inventory_reply(prompt, schema, batch_sources)
+                        elif allow_parallel_batches and number + 1 < len(batches):
+                            summaries, next_summaries = yield from inventory_pair_replies(
+                                (prompt, schema), batches[number + 1])
+                            if summaries is None:
+                                summaries = yield from inventory_reply(prompt, schema, batch_sources)
+                            elif next_summaries is not None:
+                                prefetched[number + 1] = next_summaries
+                        else:
+                            summaries = yield from inventory_reply(prompt, schema, batch_sources)
                         retry = [key for key in schema['required'] if key not in summaries]
                         if retry:
-                            corrected = yield from inventory_reply(*repair_request(retry, chunks, text_configuration))
-                            summaries.update(corrected)
+                            # When an entire multi-file batch fails, halve it to relieve context pressure.
+                            for retry_prompt, retry_schema in repair_batches(
+                                    retry, chunks, text_configuration, split=not summaries):
+                                retry_sources = batch_guarded_sources(retry_schema['required'])
+                                corrected = yield from inventory_reply(retry_prompt, retry_schema, retry_sources)
+                                summaries.update(corrected)
                         text = render_batch(summaries, schema, chunks, gaps=inventory_gaps)
-                        require_inventory()
+                        require_inventory(batch_sources)
                         with transaction.atomic():
                             page = emit('answer', {'text': text})
                             progress = emit('milestone', milestone('files', int(schema['required'][-1]),
@@ -3121,6 +3179,8 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                         answer_parts.append(text)
                         yield page
                         yield progress
+                    # Final whole-scope verification before completing the inventory task.
+                    require_inventory()
                     answer = ''.join(answer_parts)
                     citations = [{**ref, 'supported_claims': claims_for(answer, number)}
                                  for number, ref in enumerate(citations, 1)]
@@ -3229,16 +3289,31 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                 if durable_prose:
                     remember({'draft': draft})
 
+                from .context_budget import DEFAULT_EVIDENCE_CONTEXT_MAX_CHARS, continuation_budget_chars
+                continuation_tail_limit = continuation_budget_chars(
+                    rendered_prompt, CONTINUATION_CONTEXT_CHARS,
+                    max_prompt_chars=getattr(settings, 'MCP_RAG_EVIDENCE_CONTEXT_MAX_CHARS',
+                                             DEFAULT_EVIDENCE_CONTEXT_MAX_CHARS) + CONTINUATION_CONTEXT_CHARS)
+                simple_direct = (
+                    intent == INTENT_DIRECT and len(tasks) == 1
+                    and not (chunks or web_results or business_observations or calculation_mode
+                             or mixed_mode or verify_draft or synthesis or step.final_summary)
+                )
+                enable_answer_thinking = (
+                    not calculation_mode
+                    and (not simple_direct or getattr(settings, 'MCP_RAG_DIRECT_ENABLE_THINKING', False))
+                )
+
                 def start_model():
-                    prompt = continuation_prompt(rendered_prompt, answer_parts, markers.cited, CONTINUATION_CONTEXT_CHARS)
+                    prompt = continuation_prompt(rendered_prompt, answer_parts, markers.cited, continuation_tail_limit)
                     return iter(_client_parts(client, prompt, None,
-                                              enable_thinking=not calculation_mode))
+                                              enable_thinking=enable_answer_thinking))
 
                 def continue_draft(prefix):
                     # Unlike a published answer, this prefix still uses the
                     # model's original source numbers and has not passed review.
                     require_current_answer()
-                    prompt = continuation_prompt(rendered_prompt, [prefix], (), CONTINUATION_CONTEXT_CHARS, draft=True)
+                    prompt = continuation_prompt(rendered_prompt, [prefix], (), continuation_tail_limit, draft=True)
                     return iter(_client_parts(client, prompt, None, enable_thinking=True))
 
                 def repair_private_answer():

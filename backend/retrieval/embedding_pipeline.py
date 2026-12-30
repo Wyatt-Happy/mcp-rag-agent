@@ -1,7 +1,8 @@
 """Frozen internal embedding contracts for build and query of one index generation."""
 import math
 import re
-from threading import current_thread
+from threading import Lock, current_thread
+from time import monotonic
 
 from django.conf import settings
 
@@ -11,10 +12,27 @@ class EmbeddingPipelineError(ValueError):
 
 
 class _EmbeddingDependencyCancellation:
+    _DB_CHECK_INTERVAL = 0.5
+
     def __init__(self, snapshot, cancelled):
         self.snapshot, self.cancelled = snapshot, cancelled
+        self._lock = Lock()
+        self._last_db_check = 0.0
+        self._snapshot_stale = False
 
     def is_set(self):
+        # Always observe in-memory cancellation immediately with zero DB overhead.
+        if self.cancelled is not None and self.cancelled.is_set():
+            return True
+        now = monotonic()
+        with self._lock:
+            if self._snapshot_stale:
+                return True
+            # Throttle heavyweight DB connect/Fernet/HMAC polling from 50ms to 500ms
+            # while embed() still validates synchronously before and after each call.
+            if self._last_db_check and now - self._last_db_check < self._DB_CHECK_INTERVAL:
+                return False
+            self._last_db_check = now
         from django.db import connections, DatabaseError
         from model_gateway.configuration import snapshot_is_current
         try:
@@ -22,9 +40,14 @@ class _EmbeddingDependencyCancellation:
             if current_thread().name == 'mra-embedding-transport' and connections['default'].vendor == 'postgresql':
                 with connections['default'].cursor() as cursor:
                     cursor.execute("SET statement_timeout = '250ms'")
-            return (self.cancelled is not None and self.cancelled.is_set()
-                    or not snapshot_is_current(self.snapshot, 'embedding'))
+            stale = not snapshot_is_current(self.snapshot, 'embedding')
+            if stale:
+                with self._lock:
+                    self._snapshot_stale = True
+            return stale
         except (DatabaseError, ValueError, TypeError):
+            with self._lock:
+                self._snapshot_stale = True
             return True
         finally:
             # The original transport watcher has its own thread-local ORM

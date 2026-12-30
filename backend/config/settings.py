@@ -249,6 +249,13 @@ MCP_RAG_MODEL_QUANTIZATION = os.environ.get('MCP_RAG_MODEL_QUANTIZATION', '')
 MCP_RAG_MODEL_TOKENIZER_VERSION = os.environ.get('MCP_RAG_MODEL_TOKENIZER_VERSION', '')
 MCP_RAG_MODEL_TOKEN = os.environ.get('MCP_RAG_MODEL_TOKEN', '')
 MCP_RAG_MODEL_TIMEOUT_SECONDS = positive_setting('MCP_RAG_MODEL_TIMEOUT_SECONDS', 60)
+# Context budgeting, inventory batching and latency controls.
+MCP_RAG_EVIDENCE_CONTEXT_MAX_CHARS = positive_setting('MCP_RAG_EVIDENCE_CONTEXT_MAX_CHARS', 48000)
+MCP_RAG_INVENTORY_MAX_BATCH_CHARS = positive_setting('MCP_RAG_INVENTORY_MAX_BATCH_CHARS', 12000)
+MCP_RAG_INVENTORY_PARALLEL_BATCHES = (
+    os.environ.get('MCP_RAG_INVENTORY_PARALLEL_BATCHES', '1').strip().lower() in {'1', 'true', 'yes'})
+MCP_RAG_DIRECT_ENABLE_THINKING = (
+    os.environ.get('MCP_RAG_DIRECT_ENABLE_THINKING', '0').strip().lower() in {'1', 'true', 'yes'})
 # Compose enables planning. Each installation still supplies its own model binding.
 MCP_RAG_AGENT_MODEL_PLANNER_ENABLED = (
     os.environ.get('MCP_RAG_AGENT_MODEL_PLANNER_ENABLED') == '1')

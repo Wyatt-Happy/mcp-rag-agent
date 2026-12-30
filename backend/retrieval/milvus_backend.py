@@ -4,10 +4,20 @@ import hashlib
 import json
 import math
 from bisect import bisect_right
+from collections import deque
 from dataclasses import dataclass
-from http.client import HTTPConnection, HTTPException, HTTPSConnection, IncompleteRead
+from http.client import (
+    BadStatusLine,
+    HTTPConnection,
+    HTTPException,
+    HTTPSConnection,
+    IncompleteRead,
+    RemoteDisconnected,
+    _CS_IDLE,
+)
 from ipaddress import IPv4Address, IPv4Network
 from itertools import pairwise
+from threading import Lock
 from time import monotonic, sleep
 from urllib.parse import urlsplit
 
@@ -34,6 +44,53 @@ _FILTER_BATCH = 20_000
 _TEMPLATE_BATCH = 500_000
 _COMPLEMENT_MIN_RANGES = 32
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+_MILVUS_POOL_MAX_PER_KEY = 4
+_MILVUS_POOL_IDLE_TTL = 15.0
+_MILVUS_POOL_LOCK = Lock()
+_MILVUS_POOL: dict[tuple[str, str, int], deque[tuple[float, HTTPConnection]]] = {}
+
+
+def _acquire_milvus_connection(scheme, host, port):
+    key = (scheme, host, port)
+    now = monotonic()
+    with _MILVUS_POOL_LOCK:
+        bucket = _MILVUS_POOL.get(key)
+        while bucket:
+            expires_at, conn = bucket.pop()
+            if expires_at > now and conn.sock is not None and getattr(conn, '_HTTPConnection__state', None) == _CS_IDLE:
+                return conn
+            try:
+                conn.close()
+            except OSError:
+                pass
+    return None
+
+
+def _release_milvus_connection(scheme, host, port, conn, response):
+    if (conn is None or response is None or response.will_close or not response.isclosed()
+            or conn.sock is None or getattr(conn, '_HTTPConnection__state', None) != _CS_IDLE):
+        if conn is not None:
+            conn.close()
+        return
+    key = (scheme, host, port)
+    now = monotonic()
+    evicted = None
+    with _MILVUS_POOL_LOCK:
+        bucket = _MILVUS_POOL.setdefault(key, deque())
+        while bucket and bucket[0][0] <= now:
+            _, stale = bucket.popleft()
+            try:
+                stale.close()
+            except OSError:
+                pass
+        if len(bucket) >= _MILVUS_POOL_MAX_PER_KEY:
+            _, evicted = bucket.popleft()
+        bucket.append((now + _MILVUS_POOL_IDLE_TTL, conn))
+    if evicted is not None:
+        try:
+            evicted.close()
+        except OSError:
+            pass
 
 
 class MilvusIndexError(EmbeddingPipelineError):
@@ -212,43 +269,65 @@ class MilvusIndex:
             # Keep the handshake bounded independently of search execution.
             timeout = min(timeout, 120, settings.MCP_RAG_EXECUTION_TIMEOUT_SECONDS)
         headers = {'Content-Type': 'application/json', 'Accept-Type-Allow-Int64': 'true'}
+        if self._token:
+            headers['Authorization'] = 'Bearer ' + self._token
+        body = json.dumps({'collectionName': self._name, **payload}, ensure_ascii=False,
+                          allow_nan=False, separators=(',', ':')).encode()
         connection_type = HTTPSConnection if self._scheme == 'https' else HTTPConnection
-        connection = connection_type(self._host, self._port, timeout=timeout)
-        try:
-            if self._token:
-                headers['Authorization'] = 'Bearer ' + self._token
-            body = json.dumps({'collectionName': self._name, **payload}, ensure_ascii=False,
-                              allow_nan=False, separators=(',', ':')).encode()
-            if searching:
-                connection.connect()
+        for attempt in range(2):
+            pooled = _acquire_milvus_connection(self._scheme, self._host, self._port) if attempt == 0 else None
+            reused = pooled is not None
+            connection = pooled if reused else connection_type(self._host, self._port, timeout=timeout)
+            response = None
+            keep_alive = False
+            try:
+                req_timeout = timeout
+                if searching:
+                    if not reused:
+                        connection.connect()
+                    self._check()
+                    req_timeout = settings.MCP_RAG_EXECUTION_TIMEOUT_SECONDS
+                    if self._deadline is not None:
+                        req_timeout = min(req_timeout, max(0.001, self._deadline - monotonic()))
+                    connection.sock.settimeout(req_timeout)
+                elif reused and connection.sock is not None:
+                    connection.sock.settimeout(req_timeout)
+                headers['Request-Timeout'] = str(math.ceil(req_timeout))
+                connection.request('POST', '/v2/vectordb/' + path, body, headers)
+                response = connection.getresponse()
+                if response.status == 429 or 500 <= response.status <= 599:
+                    raise MilvusIndexError('milvus_transport_unavailable')
+                if response.status != 200:
+                    raise MilvusIndexError('milvus_http_failed')
+                raw = response.read(_MAX_RESPONSE_BYTES + 1)
+                if len(raw) > _MAX_RESPONSE_BYTES:
+                    raise MilvusIndexError('milvus_response_too_large')
+                result = json.loads(raw)
+                response.close()
+                keep_alive = True
+                break
+            except (RemoteDisconnected, BadStatusLine, BrokenPipeError, ConnectionResetError):
+                if reused and attempt == 0:
+                    continue
                 self._check()
-                timeout = settings.MCP_RAG_EXECUTION_TIMEOUT_SECONDS
-                if self._deadline is not None:
-                    timeout = min(timeout, max(0.001, self._deadline - monotonic()))
-                connection.sock.settimeout(timeout)
-            headers['Request-Timeout'] = str(math.ceil(timeout))
-            connection.request('POST', '/v2/vectordb/' + path, body, headers)
-            response = connection.getresponse()
-            if response.status == 429 or 500 <= response.status <= 599:
-                raise MilvusIndexError('milvus_transport_unavailable')
-            if response.status != 200:
-                raise MilvusIndexError('milvus_http_failed')
-            raw = response.read(_MAX_RESPONSE_BYTES + 1)
-            if len(raw) > _MAX_RESPONSE_BYTES:
-                raise MilvusIndexError('milvus_response_too_large')
-            result = json.loads(raw)
-        except MilvusIndexError:
-            raise
-        except TimeoutError:
-            self._check()
-            raise MilvusIndexError('milvus_request_timeout') from None
-        except (OSError, IncompleteRead):
-            self._check()
-            raise MilvusIndexError('milvus_transport_unavailable') from None
-        except (HTTPException, ValueError, TypeError):
-            raise MilvusIndexError('milvus_request_failed') from None
-        finally:
-            connection.close()
+                raise MilvusIndexError('milvus_transport_unavailable') from None
+            except MilvusIndexError:
+                raise
+            except TimeoutError:
+                self._check()
+                raise MilvusIndexError('milvus_request_timeout') from None
+            except (OSError, IncompleteRead):
+                self._check()
+                raise MilvusIndexError('milvus_transport_unavailable') from None
+            except (HTTPException, ValueError, TypeError):
+                raise MilvusIndexError('milvus_request_failed') from None
+            finally:
+                if keep_alive:
+                    _release_milvus_connection(self._scheme, self._host, self._port, connection, response)
+                else:
+                    if response is not None:
+                        response.close()
+                    connection.close()
         self._check()
         if not isinstance(result, dict) or type(result.get('code')) is not int or result['code'] != 0:
             raise MilvusIndexError('milvus_operation_failed')

@@ -21,10 +21,12 @@ from agent_runtime.workspace_answer import (
     parse_intent,
     retain_verified_measurements,
 )
+from django.conf import settings
 from django.utils import timezone
 from retrieval.workbook_evidence import record_view, rule_view
 
 from .answer_calculation import CalculationStream, render_calculation_answer
+from .context_budget import DEFAULT_EVIDENCE_CONTEXT_MAX_CHARS, compact_evidence_contexts
 
 __all__ = (
     'INTENT_DIRECT', 'INTENT_MAX_TOKENS', 'INTENT_RETRIEVE', 'INTENT_REUSE',
@@ -120,7 +122,12 @@ def bound_pdf_page_ranges(chunk, citation):
 def _numbered_evidence(chunks, web=(), *, record=None, citations=(), question=''):
     evidence = []
     by_reference = {citation['chunk_id']: citation for citation in citations}
-    for chunk in chunks:
+    if record:
+        parent_contexts = [''] * len(chunks)
+    else:
+        budget = getattr(settings, 'MCP_RAG_EVIDENCE_CONTEXT_MAX_CHARS', DEFAULT_EVIDENCE_CONTEXT_MAX_CHARS)
+        parent_contexts = compact_evidence_contexts(chunks, max_total_chars=budget)
+    for chunk, parent_context in zip(chunks, parent_contexts):
         source = _source_identity(chunk)
         pages = bound_pdf_page_ranges(chunk, by_reference.get(getattr(chunk, 'evidence_reference', None)))
         if record and (getattr(chunk, 'table_data', None) or {}).get('kind') in ('xlsx_rows', 'xls_rows'):
@@ -129,7 +136,7 @@ def _numbered_evidence(chunks, web=(), *, record=None, citations=(), question=''
             continue
         structure = _docx_structure(chunk, source) if not record else {}
         evidence.append(json.dumps({'source': source, 'text': _citable_text(chunk, record),
-                           'context': '' if record else getattr(chunk, 'parent_text', ''),
+                           'context': parent_context,
                            'section': [] if record else getattr(chunk, 'section_path', []),
                            'structure': '' if record else getattr(chunk, 'context_header', ''),
                            **({'docx_structure': structure} if structure else {}),

@@ -226,6 +226,9 @@ class HTTPEmbeddingClient(_PrivateModelEndpoint):
                 raise RuntimeError('embedding_upstream_unavailable')
             if len(raw) > MAX_EMBEDDING_RESPONSE_BYTES:
                 raise RuntimeError('embedding_response_too_large')
+            response.close()
+            transport.release(response)
+            response = None
         except (http.client.HTTPException, OSError, ValueError):
             _check_embedding_execution(deadline, cancelled)
             raise RuntimeError('embedding_upstream_unavailable') from None
