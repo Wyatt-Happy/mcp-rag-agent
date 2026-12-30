@@ -11,7 +11,8 @@ from .turn_tasks import MAX_TASKS, dialogue_enabled, final_delivery
 
 BUSINESS_RECEIPT_EVENT = 'business_receipt'
 SUPPLEMENT_RECEIPT_EVENT = 'supplement_receipt'
-PRIVATE_RECEIPT_EVENTS = ('control_receipt', BUSINESS_RECEIPT_EVENT, SUPPLEMENT_RECEIPT_EVENT)
+HISTORY_RECEIPT_EVENT = 'history_receipt'
+PRIVATE_RECEIPT_EVENTS = ('control_receipt', BUSINESS_RECEIPT_EVENT, SUPPLEMENT_RECEIPT_EVENT, HISTORY_RECEIPT_EVENT)
 BUSINESS_ACTIVITY_EVENTS = ('business_tool', 'business_refresh')
 _SIGNING_SALT = 'conversation.business.receipt/v1'
 _ALL_TASKS = range(1, MAX_TASKS + 1)

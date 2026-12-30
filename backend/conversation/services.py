@@ -950,7 +950,8 @@ def _run_is_running(user, run_id, kb_id, *, disconnected=None, chunks=None,
             source_ids = list(dict.fromkeys(source.pk for source in observations))
             workspace = getattr(settings, 'MCP_RAG_WORKSPACE_GROUPS_ENABLED', False)
             if workspace:
-                currents = _current_workspace_chunks(user, source_ids, library_ids, version_ids=version_ids)
+                currents = (_current_workspace_chunks(user, source_ids, library_ids, version_ids=version_ids)
+                            if source_ids else {})
                 current_parents = _source_parent_rows(currents.values())
                 original_parents = _source_parent_rows(observations)
                 generations = {getattr(source, 'replay_index', {}).get('generation_id')
@@ -1092,6 +1093,11 @@ def require_recovery_sources(user, run):
         return
     if sources := state.get('capture', {}).get('sources'):
         _execution_sources(user, run, sources)
+    if state.get('history_selection') or state.get('context_action') == 'search_history':
+        from .history_lookup import restore
+        lookup = restore(user, run, required=True)
+        if lookup.goal(run.question) != state['effective_question']:
+            raise PermissionError('Run context unavailable')
     if state.get('context_action') == 'continue_previous' and state.get('effective_question') != run.question:
         target = continuation_target(user, run)
         if target is None or target[1] != state['effective_question']:
@@ -1332,6 +1338,8 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
 
     def remember(checkpoint):
         state.update(checkpoint)
+        if checkpoint.get('stage') == 'planned' and selected_history is not None:
+            state['history_selection'] = True
         if not heartbeat.owned.filter(run__status='running').exclude(
                 checkpoint__has_key='stopped_turn').update(checkpoint=state):
             raise RunConflict('Run already executing')
@@ -1347,12 +1355,19 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
         except (PermissionError, ValueError, KeyError, Unreplayable):
             raise RunConflict('access_revoked') from None
 
-    from . import evidence_reuse
+    from agent_runtime import conversation_recall
+    from . import evidence_reuse, history_lookup
     evidence_lease = None
+    selected_history = None
 
     def running(*args, **kwargs):
-        if evidence_lease is not None and kwargs.get('chunks') is not None:
-            kwargs['verify_projection'] = lambda current, rows: evidence_lease.valid(user, current)
+        if selected_history is not None or evidence_lease is not None and kwargs.get('chunks') is not None:
+            if selected_history is not None:
+                kwargs['chunks'] = list({id(row): row for row in (
+                    *(kwargs.get('chunks') or ()), *selected_history.proofs)}.values())
+            kwargs['verify_projection'] = lambda current, rows: (
+                (evidence_lease is None or evidence_lease.valid(user, current))
+                and (selected_history is None or selected_history.valid(user, current)))
         return _check_run_guard(*args, execution_generation=execution_generation,
                                 interrupt=interrupt, on_retry=log_interruption, **kwargs)
 
@@ -1451,6 +1466,16 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
     def local_controls():
         return (isinstance(client, HTTPModelClient) and client.provider == 'vllm'
                 and urlparse(client.endpoint).hostname in ('127.0.0.1', '::1', 'localhost'))
+
+    def history_page(prompt, schema, batch):
+        nonlocal selected_history
+        selected_history = batch
+        try:
+            text, failure = yield from control_reply(prompt, turn_tasks.NEXT_INTENT_MAX_TOKENS,
+                'plan', library_ids, (), json_schema=schema)
+            return '' if failure else text
+        finally:
+            selected_history = None
 
     def current_only():
         return not (active_memory or inherited or task_resume_id or any(
@@ -1820,6 +1845,8 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
         """Execute graph requests on the Django request thread up to document lookup."""
         reviewing = False
         while request['kind'] not in {'document', 'refine_document'}:
+            if selected_history is not None and request['kind'] in {'business', 'web'}:
+                raise RunConflict('access_revoked')
             if reviewing and request['kind'] in {'business', 'web'}:
                 yield from report('followup', number=task_id, repeatable=True)
                 reviewing = False
@@ -1913,6 +1940,14 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
         text_configuration = validate_run_text_configuration(run)
         effective_question = run.question
         recalled_answer, context_action = None, None
+        has_selection = state.get('history_selection') or state.get('context_action') == 'search_history'
+        if task_resume_id or has_selection:
+            try:
+                selected_history = history_lookup.restore(user, run, required=bool(has_selection))
+            except PermissionError:
+                raise RunConflict('access_revoked') from None
+            if selected_history is not None and not evidence_reuse.local_model(client):
+                raise RunConflict('access_revoked')
         if task_resume_id:
             try:
                 checkpoint, all_chunks, history_sources = restore_task_clarification(
@@ -1920,6 +1955,10 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
             except (PermissionError, ValueError):
                 raise RunConflict('access_revoked') from None
             effective_question = checkpoint['effective_question']
+            if selected_history is not None:
+                context_action = 'search_history'
+                if effective_question != selected_history.goal(run.question):
+                    raise RunConflict('access_revoked')
             capture = checkpoint['capture']
             library_ids = run_library_ids(run, require_selected=True)
             version_ids = run_version_ids(run)
@@ -1944,7 +1983,7 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                                       if item.get('kind') != 'web' and item['chunk_id'] in by_reference]
                              for number, task in previous_tasks.items() if number in completed_ids
                              and not business_task_hidden(hidden_tasks, number)}
-            memory, _ = continuation_memory(user, run)
+            memory = [] if selected_history is not None else continuation_memory(user, run)[0]
             web_allowed = web_search_enabled()
         elif comparison_resume:
             try:
@@ -1969,6 +2008,10 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
             recalled_answer = state.get('recalled_answer')
             if context_action == 'recall_previous_question':
                 recalled_answer = recall_previous_question(user, run)
+            elif selected_history is not None:
+                if selected_history.goal(run.question) != effective_question:
+                    raise RunConflict('access_revoked')
+                recalled_answer = selected_history.answer(run.question)
         elif run.scope_mode == 'auto':
             continuation = continuation_target(user, run) if run.task_kind == 'qa' else None
             if structured:
@@ -1983,12 +2026,16 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                         version_ids=run_version_ids(run), question=run.question, previous_question=previous_question)
                 offered_document_ids = {item['version_id'] for item in document_titles}
                 planning_web = web_search_enabled()
+                searchable = (staged and run.task_kind == 'qa' and evidence_reuse.local_model(client)
+                              and getattr(settings, 'MCP_RAG_WORKSPACE_GROUPS_ENABLED', False)
+                              and history_lookup.available(user, run))
                 yield emit('step', step_payload('intent'))
                 started = monotonic()
 
                 def decode_plan(reply, failure):
                     chosen = turn_tasks.choose_structured_plan(reply, plan_input, has_history=bool(planning_memory),
-                        failure_reason=failure, previous_question=previous_question, business=dialogue, web=planning_web,
+                        failure_reason=failure, previous_question=previous_question, business=enable_business,
+                        web=planning_web, searchable_history=searchable,
                         document_version_ids=offered_document_ids,
                         staged=staged,
                         public_history=tuple(item['question'] for item in planning_memory))
@@ -1997,6 +2044,27 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                         return turn_tasks.choose_structured_plan('', plan_input, has_history=bool(planning_memory))
                     return chosen
 
+                def understand():
+                    prompt = turn_tasks.plan_prompt(plan_input, planning_memory, structured=True, staged=staged,
+                        web=planning_web, previous_question=previous_question,
+                        business_tools=business_tools if enable_business else None, document_titles=document_titles,
+                        searchable_history=searchable)
+                    graph = run_understanding_graph(prompt, turn_tasks.PLAN_MAX_TOKENS, decode_plan, staged=staged)
+                    request = next(graph)
+                    schema = turn_tasks.workspace_plan.plan_schema(history_size=len(planning_memory),
+                        previous=bool(previous_question), business=enable_business, document_version_ids=offered_document_ids,
+                        web=planning_web, searchable_history=searchable)
+                    while True:
+                        reply = yield from control_reply(request['prompt'], request['max_tokens'],
+                                                         'plan', library_ids, planning_sources, json_schema=schema)
+                        if reply[1] == 'model_error':
+                            schema = None
+                        try:
+                            request = graph.send(reply)
+                        except StopIteration as done:
+                            return done.value
+
+                enable_business = dialogue
                 stopped = stopped_turn(user, run, continuation, web_allowed=planning_web) if staged else None
                 restart = False
                 if stopped:
@@ -2014,24 +2082,47 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                         'conversation_action': 'continue_previous'}
                 else:
                     plan_input = previous_question if restart else run.question
-                    prompt = turn_tasks.plan_prompt(plan_input, planning_memory, structured=True, staged=staged,
-                        web=planning_web, previous_question=previous_question,
-                        business_tools=business_tools if dialogue else None, document_titles=document_titles)
-                    graph = run_understanding_graph(prompt, turn_tasks.PLAN_MAX_TOKENS, decode_plan, staged=staged)
-                    request = next(graph)
-                    schema = turn_tasks.workspace_plan.plan_schema(history_size=len(planning_memory),
-                        previous=bool(previous_question), business=dialogue, document_version_ids=offered_document_ids,
-                        web=planning_web)
-                    while True:
-                        reply = yield from control_reply(request['prompt'], request['max_tokens'],
-                                                         'plan', library_ids, planning_sources, json_schema=schema)
-                        if reply[1] == 'model_error':
-                            schema = None
-                        try:
-                            request = graph.send(reply)
-                        except StopIteration as done:
-                            planned_tasks, plan_receipt = done.value
-                            break
+                    searchable = searchable and not restart
+                    planned_tasks, plan_receipt = yield from understand()
+                    action = plan_receipt.get('conversation_action')
+                    requested = action == 'search_history'
+                    if searchable and (requested or conversation_recall.needs_lookup(
+                            run.question, recent=planning_memory,
+                            anchored=bool(action == 'continue_previous' and continuation),
+                            evidence_task=any(t['intent'] != INTENT_DIRECT or t.get('business') or t.get('web')
+                                              for t in planned_tasks))):
+                        lookup_prompt, lookup_schema = conversation_recall.lookup_request(run.question, planning_memory)
+                        response, failed = yield from control_reply(lookup_prompt, turn_tasks.NEXT_INTENT_MAX_TOKENS,
+                            'plan', library_ids, planning_sources, json_schema=lookup_schema)
+                        lookup = None if failed else conversation_recall.read_lookup(
+                            run.question, response, recent=planning_memory)
+                        if lookup and lookup.action != 'none':
+                            try:
+                                selected_history = yield from history_lookup.resolve(user, run, lookup, ask=history_page)
+                            except PermissionError:
+                                raise RunConflict('access_revoked') from None
+                        elif requested and lookup is not None and lookup.action == 'none':
+                            searchable = False
+                            planned_tasks, plan_receipt = yield from understand()
+                        elif requested or lookup is None:
+                            selected_history = history_lookup.Selection('missing', [])
+                    if selected_history is not None:
+                        if not running(user, run_id, library_ids, disconnected=disconnected, chunks=()):
+                            raise RunConflict('access_revoked')
+                        # A historical utterance cannot by itself authorize external tools.
+                        planning_memory, planning_sources = [], selected_history.chunks
+                        previous_question, searchable, planning_web, enable_business = None, False, False, False
+                        effective_question = plan_input = selected_history.goal(run.question)
+                        recalled_answer = selected_history.answer(run.question)
+                        if selected_history.action in ('redo', 'adapt'):
+                            planned_tasks, plan_receipt = yield from understand()
+                            if (plan_receipt.get('conversation_action') != 'answer_current'
+                                    or any(t.get('web') or t.get('business') or t['intent'] in (INTENT_WEB, INTENT_REUSE)
+                                           for t in planned_tasks)):
+                                planned_tasks = turn_tasks.fallback_plan(plan_input, structured=True)
+                        else:
+                            planned_tasks = turn_tasks.fallback_plan(run.question, structured=True)
+                        plan_receipt.update(conversation_action='search_history', accepted_task_count=len(planned_tasks))
                     if restart:
                         plan_receipt['conversation_action'] = 'continue_previous'
                     elif stopped and plan_receipt.get('conversation_action') == 'continue_previous':
@@ -2065,6 +2156,12 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                     if continuation and continuation_target(user, run) == continuation:
                         effective_question = continuation[1]
                         context['anchor_run_id'] = continuation[0]
+                        try:
+                            selected_history = history_lookup.inherited_selection(user, run, continuation)
+                        except PermissionError:
+                            raise RunConflict('access_revoked') from None
+                        if selected_history is not None:
+                            planning_memory = []
                     elif continuation:
                         raise RunConflict('access_revoked')
                     else:
@@ -2148,6 +2245,15 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                 else:
                     run = route_automatic_scope(user, run, client, disconnected=disconnected,
                         planned_context=context, continuation=continuation, skip_retrieval=True)
+                if selected_history is not None:
+                    if not selected_history.valid(user, run):
+                        raise RunConflict('access_revoked')
+                    prior_receipt = run.events.filter(event_type=history_lookup.HISTORY_RECEIPT_EVENT).first()
+                    if prior_receipt is None:
+                        receipt = emit(history_lookup.HISTORY_RECEIPT_EVENT, {'token': selected_history.token(run)})
+                        run.last_event_sequence = receipt.sequence
+                    elif prior_receipt.payload != {'token': selected_history.token(run)}:
+                        raise RunConflict('access_revoked')
                 capture = capture_run(run, client)
             else:
                 yield emit('retrieval', {'status': 'routing'})
@@ -2175,7 +2281,10 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
         if not resuming:
             library_ids = run_library_ids(run, require_selected=True)
             version_ids = run_version_ids(run)
-            memory, history_sources = ([], []) if recalled_answer is not None else continuation_memory(user, run)
+            if selected_history is not None:
+                memory, history_sources = [], selected_history.chunks
+            else:
+                memory, history_sources = ([], []) if recalled_answer is not None else continuation_memory(user, run)
             if (getattr(settings, 'MCP_RAG_WORKSPACE_GROUPS_ENABLED', False)
                     and not running(user, run_id, library_ids, disconnected=disconnected, chunks=history_sources)):
                 raise RunConflict('access_revoked')
@@ -2220,6 +2329,10 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
         source_registry = []
         # A keyed record and the rule applied to it are one evidence request;
         # splitting them (or inheriting just the quoted policy) loses the join.
+        if selected_history is not None:
+            web_allowed = False
+            if any(t.get('web') or t.get('business') or t['intent'] == INTENT_WEB for t in tasks):
+                raise RunConflict('access_revoked')
         record = (record_query(effective_question) if library_ids and run.scope_mode == 'auto'
                   and run.task_kind != 'compare' and recalled_answer is None
                   and not any(task.get('inventory') for task in tasks)
@@ -2299,7 +2412,7 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                                                operations=operations, inherited=inherited)
         remember({'stage': 'planned', 'tasks': tasks, 'effective_question': effective_question,
                   'context_action': context_action,
-                  'recalled_answer': None if context_action == 'recall_previous_question' else recalled_answer,
+                  'recalled_answer': None if context_action in ('recall_previous_question', 'search_history') else recalled_answer,
                   'clarification_id': str(clarification.pk) if resuming else None})
         schedule = TurnSchedule(tasks, completed_ids, task_mode=task_mode, structured=structured,
                                 dialogue=dialogue, resume_id=task_resume_id, recalled=recalled_answer is not None,
@@ -2409,6 +2522,26 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                              turn_tasks.task_goal(local_input, task['question'], separate=len(tasks) > 1)
                              if task_mode else task['question'])
             local_instruction = task_question
+            history_positions = ''
+            if selected_history is not None and selected_history.action == 'discuss':
+                # Reduce the preceding pages in order. Keep the most recent page
+                # verbatim, and never represent model notes as original messages.
+                entries = selected_history.entries
+                if not selected_history.partial:
+                    history_positions = conversation_recall.occurrence_note(run.question, entries)
+                pages = iter(conversation_recall.pages(entries))
+                page, notes = next(pages), ''
+                for following in pages:
+                    notes, failure = yield from control_reply(
+                        conversation_recall.digest_request(run.question, page, notes),
+                        turn_tasks.NEXT_INTENT_MAX_TOKENS, 'plan', library_ids, history_sources)
+                    if failure or not notes.strip():
+                        raise RuntimeError('model_invalid_response')
+                    page = following
+                task_question = conversation_recall.history_context(
+                    page, question=run.question, partial=selected_history.partial, notes=notes,
+                    positions=history_positions,
+                    references=conversation_recall.reference_context(run.question, entries))
             if task.get('original_span') and task['original_span'] != task['question']:
                 task_question += '\n该项用户原话（数据）：' + json.dumps(task['original_span'], ensure_ascii=False)
             web_query = task.get('public_query', '') if structured else task_query
@@ -2429,6 +2562,7 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                 intent = INTENT_RETRIEVE
                 task = {**task, 'intent': intent}
             if (intent == INTENT_DIRECT and recalled_answer is None and library_ids
+                    and (selected_history is None or selected_history.action != 'discuss')
                     and focus.get('mode', 'general') != 'general'):
                 intent = INTENT_RETRIEVE
                 task = {**task, 'intent': intent}
@@ -2436,6 +2570,8 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
             web_outcome = ''
             narrow_public = False
             web_requested = intent == INTENT_WEB or bool(use_task_graph and task.get('web'))
+            if selected_history is not None and (web_requested or task.get('business')):
+                raise RunConflict('access_revoked')
             public_alternative = (task.get('public_alternative')
                                   if dialogue and web_requested and task_id != task_resume_id else None)
             public_origin = next((value for value in task_origins if public_alternative and
@@ -2976,6 +3112,10 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                 freeze_retrieval(capture, all_chunks,
                     json.dumps(task_prompts, ensure_ascii=False) if task_mode else rendered_prompt,
                     history_sources=history_sources)
+                if selected_history is not None:
+                    if 'conversation.history' not in capture['tool_trace']:
+                        capture['tool_trace'].append('conversation.history')
+                    capture['tool_trace'].append('conversation.lookup')
                 web_used = web_used or bool(web_results)
                 if web_used:
                     capture['tool_trace'].append('web.search')
@@ -3052,6 +3192,8 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                     raise RuntimeError('resume_unavailable')
                 answer, citations = body['text'], staged_answer['citations']
                 if context_action == 'recall_previous_question' and answer != recall_previous_question(user, run):
+                    raise RunConflict('access_revoked')
+                if selected_history is not None and recalled_answer is not None and answer != recalled_answer:
                     raise RunConflict('access_revoked')
                 defer_answer = True
             elif standalone_notice:
@@ -3372,11 +3514,12 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                                if item['资料编号'] and used.isdisjoint(item['资料编号'])]
                     if uncited:
                         gap_note += '\n\n引用缺口：' + '、'.join(uncited) + '有可用原文，本报告未引用该项资料。'
-                if gap_note:
+                annotation = gap_note + ('\n\n' + history_positions if history_positions else '')
+                if annotation:
                     require_current_answer()
-                    answer += gap_note
+                    answer += annotation
                     if not defer_answer and 'annotation' not in draft:
-                        yield publish_delta(gap_note, annotation=True)
+                        yield publish_delta(annotation, annotation=True)
                 if not _still_allowed(user, run):
                     raise RunConflict('access_revoked')
                 yield emit('step', step_payload('answer_generation', step_started_at))
@@ -3436,6 +3579,8 @@ def execute_run_stream(run_id, user, *, client=None, search_fn=None,
                 if not _still_allowed(user, current):
                     raise RunConflict('access_revoked')
                 if evidence_lease is not None and not evidence_lease.valid(user, current):
+                    raise RunConflict('access_revoked')
+                if selected_history is not None and not selected_history.valid(user, current):
                     raise RunConflict('access_revoked')
                 if step.final_summary:
                     check_business()

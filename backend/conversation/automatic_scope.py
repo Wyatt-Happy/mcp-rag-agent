@@ -540,8 +540,12 @@ def route_automatic_scope(user, run, client, *, disconnected=None, question=None
             raise RunConflict('access_revoked')
 
     guard()
-    if skip_retrieval:
-        routing = {'model_revision': 'not_used', 'prompt_version': 'workspace-route-skip/v1',
+    # A legacy route can still change the conversation action, even with one library.
+    # With the action already planned, a singleton has only one legal selection.
+    single = planned_context is not None and len(library_ids) == 1 and resume_libraries is None
+    if skip_retrieval or single:
+        version = 'workspace-route-skip/v1' if skip_retrieval else 'workspace-route-single/v1'
+        routing = {'model_revision': 'not_used', 'prompt_version': version,
                    'rule_version': 'workspace-route-rule/v1', 'bounds_version': bounds['version'],
                    'fallback_reason': ''}
         selected = library_ids[:bounds['selected_limit']]

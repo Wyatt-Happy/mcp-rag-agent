@@ -84,6 +84,7 @@ _EQUATION = re.compile(
 _SUFFIX = re.compile(r'[ \t]*(?:\*{1,2})?[ \t]*(?P<unit>[a-zA-Zμ°]+|[\u3400-\u9fff])')
 _UNIT = (r'(?:千瓦时|千米|公里|千克|公斤|毫升|小时|分钟|毫秒|万元|平方米|立方米|兆瓦|千瓦|'
          r'[a-zA-Zμ°]+(?![a-zA-Zμ°])|[元吨克升米秒度瓦人台次份张批件套班瓶箱桶包个支架本袋盒组根块杯辆条枚户间点单卷只])')
+_EACH = re.compile(rf'(?:^|[,;。(\n:])\s*每\s*({_UNIT})\s*([一二两三四五六七八九1-9])\s*({_UNIT})(?=\s*(?:[,;。)\n]|$))')
 _TERM = re.compile(rf'(?P<n>[0-9]{{1,18}}(?:\.[0-9]{{1,18}})?)'
                    rf'(?:[ \t]*(?P<u>{_UNIT}))?(?:[ \t]*\([a-zA-Z\u3400-\u9fff]{{1,16}}\))?')
 _ADD_SIGN = re.compile(r'[ \t]*([+−-])[ \t]*')
@@ -187,7 +188,14 @@ def _inputs(original: str) -> set[Decimal]:
     return numbers
 
 
-def _quantities(text: str) -> Iterable[tuple[str, Decimal, str]]:
+def _stated_rates(original: str) -> set[tuple[str, str, str]]:
+    """Match only a standalone source ratio, never a bare Chinese numeral."""
+    return {(m[1], m[2].replace('两', '二').translate(_DIGITS), m[3])
+            for code, part in iter_prose_spans(original) if not code
+            for m in _EACH.finditer(_numeric_text(_math_prose(part))) if not m[2].isdigit()}
+
+
+def _quantities(text: str, *, stated: set[tuple[str, str, str]] | None = None) -> Iterable[tuple[str, Decimal, str]]:
     """Identify values with a unit cue. Repeated suffixes select candidates
     for verification; they never imply that two units can be converted.
     """
@@ -195,6 +203,10 @@ def _quantities(text: str) -> Iterable[tuple[str, Decimal, str]]:
         if code:
             continue
         plain = _numeric_text(_math_prose(part))
+        # Equivalent wording is authorized only at its own occurrence. Do
+        # not grant that digit to another measure, equation or later claim.
+        restated = {m.start(2) for m in _EACH.finditer(plain)
+                    if (m[1], m[2], m[3]) in stated} if stated else set()
         end = -1
         for match in _NUMBER.finditer(plain):
             # The minus following an amount on this line is an operator,
@@ -215,7 +227,7 @@ def _quantities(text: str) -> Iterable[tuple[str, Decimal, str]]:
             term = _TERM.match(plain, left)
             end = term.end() if term else -1
             unit = _SUFFIX.match(plain, match.end())
-            if unit is not None:
+            if unit is not None and left not in restated:
                 yield unit['unit'], Decimal(plain[left:match.end()].replace('−', '-')), plain[left:unit.end()]
 
 
@@ -557,7 +569,7 @@ def _unverified(original: str, draft: str, allowed: set[Decimal], computed: set[
     # magnitudes to the expression inputs. Equations must match sign as well.
     magnitudes = {abs(amount) for amount in computed if amount < 0}
     missing = []
-    for unit, number, token in _quantities(draft):
+    for unit, number, token in _quantities(draft, stated=_stated_rates(original)):
         if number in magnitudes:
             continue
         if (unit in units and number not in allowed) or (unit in requested and number not in computed):

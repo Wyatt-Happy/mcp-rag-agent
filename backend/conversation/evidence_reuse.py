@@ -76,10 +76,12 @@ def _check(valid):
 
 def local_model(client):
     from model_gateway.gateway import HTTPModelClient
-    if not isinstance(client, HTTPModelClient):
-        return False
+    return isinstance(client, HTTPModelClient) and local_endpoint(client.endpoint)
+
+
+def local_endpoint(endpoint):
     try:
-        return ip_address(urlsplit(client.endpoint).hostname).is_loopback
+        return ip_address(urlsplit(endpoint).hostname).is_loopback
     except (TypeError, ValueError):
         return False
 

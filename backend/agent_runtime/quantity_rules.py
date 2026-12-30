@@ -535,6 +535,41 @@ def _margin_issues(sheet: _Sheet, checked: Sequence[dict[str, str]], prose: str)
     return issues
 
 
+def _choice_issues(cases: dict[tuple[Decimal, str], str], subjects: str, draft: str) -> list[str]:
+    """Flag false continuity only for a complete order of unique, verified choices."""
+    rankings: dict[Decimal, dict[str, Decimal]] = {}
+    for (basis, name), value in cases.items():
+        rankings.setdefault(basis, {})[name] = Decimal(value)
+    if len(rankings) < 2:
+        return []
+    winners: list[str] = []
+    for values in rankings.values():
+        low = min(values.values())
+        if list(values.values()).count(low) != 1:
+            return []
+        winners.append(min(values, key=values.__getitem__))
+    if len(set(winners)) == 1:
+        return []
+    # A prior mention, conditional alternative or quotation is not a decision.
+    choice = re.compile(rf'(仍然|仍|依旧|依然|继续|照旧)?(?:选(?:择|用)?|采用)({subjects})(?=[,;。!?\n]|$)')
+    selections: list[re.Match[str]] = []
+    for code, text in iter_prose_spans(draft):
+        if code:
+            continue
+        for sentence in re.split(r'[。!\n]', _numeric_text(_math_prose(text))):
+            for part in re.split('[,;]', re.sub(r'[*_\s]', '', sentence)):
+                if match := choice.search(part):
+                    if (re.search(r'否|不应|不能|不是|并非|错误|误以为|说法|不对|假设|[?吗“”「」『』"]', sentence)
+                            or re.search(r'不|未|别|除|勿|若$|如果$|假如$|否则|即使|即便|可能', part[:match.start()])):
+                        return []
+                    selections.append(match)
+    if [s[2] for s in selections] != winners:
+        return []
+    return [(f'前一项选择{before[2]}，后一项选择{after[2]}，两项的最低合计对应不同对象。'
+             f'核对「{after[0]}」的衔接，分别写出各自选择，不要误称为延续。')
+            for before, after in pairwise(selections) if after[1] and before[2] != after[2]]
+
+
 def relation_issues(original: str, operations: Sequence[dict[str, str]], draft: str) -> list[str]:
     """Check an explicit, local basis + subject + total even if a different
     scenario contains the claimed number. Never infer the basis across lines.
@@ -561,7 +596,7 @@ def relation_issues(original: str, operations: Sequence[dict[str, str]], draft: 
         rf'(?:^|[\n。!?;])\s*(?:按|共)?({_NUM})\s*{re.escape(sheet.basis.unit)}(?:时|情况下|计)?[, :\t]*'
         rf'({subjects})\s*(?:合计|总额|总计|共计|总费用|总耗时)(?:为|是|:)?\s*'
         rf'({_NUM})\s*{re.escape(out)}(?=[。;!\n]|$)')
-    issues = []
+    issues = _choice_issues(cases, subjects, draft)
     for code, prose in iter_prose_spans(draft):
         if not code:
             issues.extend(_margin_issues(sheet, checked, prose))

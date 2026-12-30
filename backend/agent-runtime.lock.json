@@ -11,6 +11,7 @@
     "capabilities.py": "ed99895fcfc562ce62845378b20e7f65c5c0f4e8d816b3019c3437a8c68fec9c",
     "catalog.py": "a74485dfc65479c22cef1cf03c18e9238bc024290adebe5b418d2a64cb5098aa",
     "context_io.py": "b7f59db17c7b0b6bc2dbdad78ce26db7807c2df6e064fa2715ec6c6beee60982",
+    "conversation_recall.py": "0504e285e06db59c7226fb4c26ecb3454bff64e8d5eab1a5b691daa5325d84da",
     "diagnostics.py": "719a4b525f64ff82b1656885bf648621081e58dcaa497278cdd59e195453b7ac",
     "dispatch.py": "fda8f3b9643893a236d1c063598537b585213505dd3a3feaa77463aa560c7c9b",
     "durable.py": "a2e47f56014beee31fc8e14358ba952656b913d991cbd075a0857bb8c7d7436a",
@@ -24,7 +25,7 @@
     "matrix.py": "4d06822feffb565c85107a3460f0c6ae72dfa42ae87ebf6acb07adcc3f852640",
     "mcp.py": "1781cf2f00cdb0fbc1ebc5fdbfbe92b6879c417efc474ae8f8eb8463666f9f7c",
     "models.py": "f69e22d274eea15b25be3a5e473eab9bdc2ef643ea186a555744dcb4618a5214",
-    "quantity_rules.py": "b8459e3cc69419480a4e576e96760cfe06974a4f7c04125d31ed7821a54c7db4",
+    "quantity_rules.py": "a40fa326ccd17de11d4aadddfe58d68801d5c12d9beaac712cdab09db68cd64e",
     "runtime.py": "02929ab9d8dd6e250b88bc1298dd2a86de8e0f95093c48d1631b5ee61a329a90",
     "service.py": "5dd565483d25628d9c9b4835ae56fdfeff116f9cd811d38848c2e947e0c7f9f3",
     "turn.py": "fbc749a4ae6a37e044bc8be2f37976a4cd8c8ec4bedf937b4d146498d8ae31be",
@@ -37,9 +38,9 @@
     "workspace_compare.py": "0a71ff50ce53315c21c1e810cbd745e5dd2390a4e1f9c726b7de29439ceebb5f",
     "workspace_delivery.py": "14ccd49fb0f39c0fed09e3776e619f0a16039fc61fd75c3ee5642f5d9a90f4c4",
     "workspace_graph.py": "1ce45de8441bf05493422c4af7863716a3ebb5bfda56b1c0c7a683245fce0f79",
-    "workspace_plan.py": "2c4320e405f347c9c3fdb22e20ef27f833ce8a707f83b7086b383607b5ddc449",
+    "workspace_plan.py": "d373361371e24411313fa163a1f6c7459e42a69ecb4e89b124a52f848aab0b0a",
     "workspace_stream.py": "aa773313882a6e215474062ecb16b4343783735b526163de52e5daaefde2e95e",
     "workspace_turn.py": "909bfc0cb9eb643066fb3822887aebb6190eddfa1e93fde91f5afb46375dcf16",
-    "workspace_verification.py": "78db5a23de10f766aaba94c53d8e9deb4bc2659d821d9bfdd7e749224653d523"
+    "workspace_verification.py": "dbbe56b42f7a30a2af905964d2630c0a9664aca294ea4e0f159f5057aabc3a95"
   }
 }

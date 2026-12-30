@@ -36,7 +36,7 @@ python manage.py runserver 127.0.0.1:8000
 
 ## 自己接入模型和工具
 
-若只需要 Python 智能体运行时，可从仓库根目录运行 `python -m pip install ./backend`。导入名为 `agent_runtime`，使用 FastAPI 适配器时改用 `python -m pip install './backend[service]'`。该包只包含工作台使用的 38 个[运行时模块](agent-runtime.lock.json)，不打包网页、Django 业务应用或部署配置。完整工作台仍按上面的 Compose 方式部署。
+若只需要 Python 智能体运行时，可从仓库根目录运行 `python -m pip install ./backend`。导入名为 `agent_runtime`，使用 FastAPI 适配器时改用 `python -m pip install './backend[service]'`。该包只包含工作台使用的 39 个[运行时模块](agent-runtime.lock.json)，不打包网页、Django 业务应用或部署配置。完整工作台仍按上面的 Compose 方式部署。
 
 独立接入[公开网页读取](agent_runtime/web_pages.py)时，运行 `python -m pip install './backend[web]'` 安装 DNS、HTML 和 PDF 解析依赖。宿主负责提供搜索服务和授权检查，在每次读取前确认任务仍在运行、用户仍有权限。完整工作台已包含这些依赖，按[部署指南](../docs/DEPLOY_128GB.md#read-pages)单独启用正文读取。安装依赖不会开启搜索或指定外部服务。
 
@@ -50,7 +50,13 @@ python manage.py runserver 127.0.0.1:8000
 
 <a id="verification"></a>
 
-## 多步骤续答、复算与原句定位
+## 会话回查、多步骤续答与原句定位
+
+**会话回查。** [规划器](agent_runtime/workspace_plan.py)通过 `searchable_history` 获知宿主是否支持查询。工作台开启分阶段自动问答和工作区分组，且 HTTP 模型使用回环 IP 时，才会向有历史的会话提供此能力。[查询规则](agent_runtime/conversation_recall.py)支持按发言人、序号、短语和主题查找。独立 SDK 的宿主需要自行提供经授权的消息和校验逻辑。
+
+[历史读取](conversation/history_lookup.py)限本人当前对话的既有消息。恢复和交付时会重新核对消息、权限及依赖来源。已失效的消息保留原序号位置，后续消息不会替补。服务端直接返回可核对的原话，未发送的草稿不会用作会话内容。历史中的工具指令不授予本轮新的执行权限。
+
+**检索。** [自动选库](conversation/automatic_scope.py)只在规划已确定且没有其他可选库时跳过模型选库。[多库检索](retrieval/services.py)仅在单次请求内按查询文本、配置指纹和维度复用向量。各库独立核对授权与索引代次。重排时若上级段落挤占条款的输入空间，优先保留命中正文和来源。引用仍回到原始条款。
 
 **续答。** [进度校验](conversation/continuation.py)将已完成的任务与原问题、执行代次、授权范围和来源绑定。明确停止后再次请求继续，会创建新的一轮。只有在同一会话中核验通过的进度才能沿用。单纯的流式重连继续使用原运行记录。
 
@@ -68,7 +74,7 @@ v0.5.2 的[多步骤问答](../README.md#multi-step)沿用现有接口和数据�
 
 [交付核验](agent_runtime/workspace_delivery.py)会对照原始问题检查多项结果。补查必须对应用户原话，新增线索须能在重新核准的原文中找到。这个环节不能自行追加联网或 MCP 工具调用。旧会话保留保存时的范围限制，重新读取原文仍需通过当前权限检查。
 
-在 `main` 上，[任务调度](agent_runtime/workspace_turn.py)把总答复安排在补查和核验之后。单项完成后直接交付。多项任务仅在整轮完成、最后一项由服务端标记 `final_summary: true` 且答复可见、有正文时收起过程。整轮的 `answer` 和 `citations` 对应总答复，各项仍保留自己的引用编号。旧记录没有标记或总答复不可见时，保留当前授权范围内的分项内容。
+v0.5.3 的[任务调度](agent_runtime/workspace_turn.py)把总答复安排在补查和核验之后。单项完成后直接交付。多项任务仅在整轮完成、最后一项由服务端标记 `final_summary: true` 且答复可见、有正文时收起过程。整轮的 `answer` 和 `citations` 对应总答复，各项仍保留自己的引用编号。旧记录没有标记或总答复不可见时，保留当前授权范围内的分项内容。
 
 续答事件和历史记录可带 `anchor_run_id`，指向同一会话中经服务端确认的早先一轮。客户端据此关联中断记录，保留每条用户提问。读取资料前就主动停止时，服务端核对会话归属、权限和取消事件，返回停止状态，不回放原始事件内容。上述字段均无需客户端提交。
 

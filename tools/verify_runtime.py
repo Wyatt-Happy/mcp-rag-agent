@@ -14,12 +14,15 @@ ENTRYPOINTS = {
     "__init__", "capabilities", "catalog", "dispatch", "evidence", "execution", "feedback",
     "indexing", "mcp", "service", "web", "web_research", "web_document", "workspace_answer", "workspace_graph",
     "workspace_plan", "workspace_turn", "workspace_compare", "workspace_stream",
-    "workspace_delivery", "workspace_verification", "quantity_rules",
+    "workspace_delivery", "workspace_verification", "quantity_rules", "conversation_recall",
 }
 
 # Includes functions re-exported through the conversation and agent modules.
 HOST_CALLS = {
     "workspace_plan": ("plan_schema", "plan_prompt", "choose_structured_plan", "parse_plan"),
+    "conversation_recall": ("needs_lookup", "lookup_request", "read_lookup", "requested_positions",
+                            "select_request", "history_context", "first_mention", "follows_mention",
+                            "addressed_messages", "digest_request", "occurrence_note", "reference_context"),
     "workspace_graph": ("run_understanding_graph", "run_task_graph", "missing_versions"),
     "workspace_turn": ("enrich_prompt", "final_goal", "reserve_summary", "summary_inputs"),
     "workspace_delivery": ("stage_inputs", "review_prompt", "next_step"),
@@ -79,7 +82,8 @@ def verify_host_calls(files: dict[str, bytes]) -> int:
             contracts[name] = (module, signature(definitions[name].args))
 
     seen = set()
-    for path in ("conversation/services.py", "agents/web_search_agent.py", "conversation/answer_generation.py"):
+    for path in ("conversation/services.py", "conversation/history_lookup.py",
+                 "agents/web_search_agent.py", "conversation/answer_generation.py"):
         tree = ast.parse((BACKEND / path).read_bytes(), filename=path)
         seen.update(verify_calls_in(tree, path, contracts))
 

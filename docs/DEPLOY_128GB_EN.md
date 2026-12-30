@@ -269,7 +269,7 @@ The [MinerU Tasks client](../backend/ingestion/mineru_local_client.py) expects a
 
 <a id="read-pages"></a>
 
-#### Optional page reading (main)
+#### Optional page reading (v0.5.3)
 
 **Off by default.** This lets the application server contact public sites directly. Stop at the previous step if you only want snippets. To check original sources, first approve outbound DNS and public HTTPS access. Merge these keys into your private Compose override outside Git, keeping the search URL and your other environment settings.
 
@@ -321,11 +321,13 @@ docker compose exec -T web python /app/deploy/entry.py status
 
 <a id="upgrade"></a>
 
-### Upgrade to the current main branch
+### Upgrade to v0.5.3 or the current main branch
 
 **Before upgrading**, record your Git revision, images and configuration. Quiesce writes and back up a consistent set of volumes including `postgres`, `vectors`, `runtime`, `instance`, `anchors`, `signer`, `db-auth`, `redis-auth` and `https`. Separately protect your weights, parser configuration and secrets. Avoid `down -v`. Proceed once you have a recoverable backup.
 
-Keep the same Compose project name, `COMPOSE_FILE` and private overrides. Run these commands on `main`. The `migrate` service applies Django migrations, including [0016 for evidence receipts](../backend/conversation/migrations/0016_evidence_receipt.py), before the application starts. Older turns receive no retrospective receipts. The workspace checks current access when it needs to look up the evidence again.
+Keep the same Compose project name, `COMPOSE_FILE` and private overrides. The commands below track `main`. To pin this release, start with a clean working tree, replace the first line with `git fetch origin tag v0.5.3` followed by `git switch --detach v0.5.3`, then run the Compose commands. The `migrate` service applies Django migrations, including [0016 for evidence receipts](../backend/conversation/migrations/0016_evidence_receipt.py), before the application starts. Older turns receive no retrospective receipts. The workspace checks current access when it needs to look up the evidence again.
+
+Full conversation lookup requires an HTTP model at a loopback IP. In the default setup, `chat` runs in a separate container. Changing its address to `127.0.0.1` would point the workspace back at itself. Keep the working address and check the [backend notes](../backend/README.md#verification) for feature availability.
 
 ```bash
 git pull --ff-only

@@ -10,7 +10,7 @@ from datetime import date, datetime
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, wait
 from itertools import islice
-from threading import BoundedSemaphore, Event, Thread
+from threading import BoundedSemaphore, Event, Lock, Thread
 from time import monotonic
 
 from django.conf import settings
@@ -847,6 +847,41 @@ def _check_retrieval_deadline(deadline, cancelled):
         raise TimeoutError('search_deadline')
 
 
+class _QueryVectors:
+    """Share only a successful, checked query vector within one fanout."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._pending = {}
+
+    def get(self, key, compute, deadline, cancelled):
+        while True:
+            _check_retrieval_deadline(deadline, cancelled)
+            with self._lock:
+                pending = self._pending.get(key)
+                if pending is None:
+                    pending = self._pending[key] = Future()
+                    break
+            while not pending.done():
+                _check_retrieval_deadline(deadline, cancelled)
+                wait((pending,), timeout=.05 if deadline is None else min(.05, max(0, deadline - monotonic())))
+            _check_retrieval_deadline(deadline, cancelled)
+            value = pending.result()
+            if value is not None:
+                return list(value)
+            # The previous producer failed or was cancelled. Elect a fresh one.
+        try:
+            vector = compute()
+            _check_retrieval_deadline(deadline, cancelled)
+            pending.set_result(tuple(vector))
+            return vector
+        except BaseException:
+            with self._lock:
+                del self._pending[key]
+            pending.set_result(None)
+            raise
+
+
 def _fts_query(terms):
     """Keep the same joined tokens as the Milvus Jieba analyzer, plus their components."""
     text = unicodedata.normalize('NFKC', ' '.join(terms))
@@ -980,6 +1015,38 @@ RERANK_CANDIDATES = 140
 RERANK_DOCUMENT_CHARS = 4000
 
 
+def _rerank_document(chunk, text):
+    """Keep the verified identity and clause ahead of an overlong parent window."""
+    if has_formula(chunk) or len(text) <= RERANK_DOCUMENT_CHARS:
+        return text
+    child = getattr(chunk, 'text', '')
+    if not isinstance(child, str) or not child.strip() or not text.endswith('\n' + child):
+        return text[:RERANK_DOCUMENT_CHARS]
+    suffix = '\n' + child
+    context = text[:-len(suffix)]
+    header = re.match(r'文件：[^\n]+\n版本：[^\n]+(?:\n(?:标准编号|章节|表头)：[^\n]+)*'
+                      r'(?=\n父级(?:结构上下文)?：)', context)
+    if header is None:
+        return text[:RERANK_DOCUMENT_CHARS]
+    # The child's structure header (including units) follows the parents.
+    # Don't infer boundaries when the indexed projection isn't canonical.
+    child_header = getattr(chunk, 'context_header', '')
+    if isinstance(child_header, str) and child_header.strip():
+        structure = '\n结构上下文：' + child_header.strip()
+        if not context.endswith(structure):
+            return text[:RERANK_DOCUMENT_CHARS]
+        suffix = structure + suffix
+        context = context[:-len(structure)]
+    clause = header.group() + suffix
+    remaining = RERANK_DOCUMENT_CHARS - len(clause)
+    if remaining < 0:
+        return text[:RERANK_DOCUMENT_CHARS]
+    # Do not finish with a partial number or a detached half of a condition.
+    window = context[header.end():header.end() + remaining]
+    end = max(window.rfind('\n'), window.rfind('。') + 1)
+    return clause + window[:end]
+
+
 def _configured_reranker(*, search_text_by_chunk=None, deadline=None, cancelled=None, validate_batch=None):
     """The bound rerank model as a search reranker, or None when none is bound.
 
@@ -1007,9 +1074,7 @@ def _configured_reranker(*, search_text_by_chunk=None, deadline=None, cancelled=
         documents = []
         for chunk in head:
             text = search_text_by_chunk.get(chunk.pk) or chunk.text.strip() or chunk.chunk_id
-            # Atomic equations must not lose their denominator/conditions. The
-            # same immutable projection is still used; only its slice is removed.
-            documents.append(text if has_formula(chunk) else text[:RERANK_DOCUMENT_CHARS])
+            documents.append(_rerank_document(chunk, text))
         def validate(rows, budget):
             _check_retrieval_deadline(budget, cancelled)
             try:
@@ -1532,7 +1597,8 @@ def search(user, query, limit=20, *, knowledge_base_ids=None, project_ids=None,
            content_category=None, as_of=None, version=None, embedder=None,
            reranker=None, applicable_project_ids=None, region_code=None,
            purpose_code=None, deadline=None, cancelled=None, version_ids=None,
-           _candidate_only=False, _document_focus_ids=None, _workbook_record=None, _workbook_rule=False):
+           _candidate_only=False, _document_focus_ids=None, _workbook_record=None, _workbook_rule=False,
+           _request_vectors=None):
     """Query the authorized readable Milvus generations after current source filtering."""
     if (not isinstance(query, str) or not query.strip() or type(limit) is not int
             or not 0 < limit <= 100):
@@ -1638,15 +1704,20 @@ def search(user, query, limit=20, *, knowledge_base_ids=None, project_ids=None,
         queried_generations.append(generation)
         key = (generation.embedding_version, generation.embedding_dimension)
         if key not in generation_vectors:
-            provider = generation_embedder(generation, input_type='query',
-                deadline=deadline, cancelled=cancelled) if generation.embedding_configuration else embedder
-            try:
-                # Only the original question goes to Gemma. Graph/alias names
-                # are current-scope lexical expansion inside the local engine.
-                generation_vectors[key] = checked_vector(
-                    _safe_embedding(provider, query), generation.embedding_dimension)
-            except (ValueError, TypeError, RuntimeError):
-                raise EmbeddingPipelineError('Index embedding service unavailable') from None
+            def compute():
+                provider = generation_embedder(generation, input_type='query',
+                    deadline=deadline, cancelled=cancelled) if generation.embedding_configuration else embedder
+                try:
+                    return checked_vector(_safe_embedding(provider, query), generation.embedding_dimension)
+                except (ValueError, TypeError, RuntimeError):
+                    raise EmbeddingPipelineError('Index embedding service unavailable') from None
+
+            # embedding_version is verified above against the generation's
+            # configuration. Never share an injected or unmanaged provider.
+            if _request_vectors is not None and generation.embedding_configuration:
+                generation_vectors[key] = _request_vectors.get((query, *key), compute, deadline, cancelled)
+            else:
+                generation_vectors[key] = compute()
         validate_generation_configuration(generation)
         _check_retrieval_deadline(deadline, cancelled)
         # The embedding call may have observed a concurrent revocation. Build
@@ -1917,6 +1988,7 @@ def _parallel_branch_results(user, query, allowed, searchers, options, max_paral
     total_deadline = monotonic() + total_timeout_seconds
     global_slots = _FANOUT_SLOTS
     request_slots = BoundedSemaphore(max_parallel)
+    local_options = dict(options, _request_vectors=_QueryVectors()) if len(allowed) > 1 else options
     try:
         while pending or running:
             _check_retrieval_deadline(None, request_cancelled)
@@ -1939,8 +2011,9 @@ def _parallel_branch_results(user, query, allowed, searchers, options, max_paral
                 deadline = min(total_deadline, monotonic() + branch_timeout_seconds)
                 cancelled, future = Event(), Future()
                 running[future] = (knowledge_base_id, deadline, cancelled)
+                branch_options = local_options if searcher is _search_without_rerank else options
                 worker = Thread(target=_run_search_branch,
-                    args=(future, searcher, user, query, knowledge_base_id, options,
+                    args=(future, searcher, user, query, knowledge_base_id, branch_options,
                           deadline, cancelled, global_slots, request_slots), daemon=True,
                     name='mra-search-branch')
                 try:

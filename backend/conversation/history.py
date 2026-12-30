@@ -441,6 +441,7 @@ def _replacement_goal(previous):
 @bind_read_service('read')
 def continuation_target(user, run):
     """Read the effective user request for semantic continuation within this scope."""
+    from . import evidence_reuse, history_lookup
     if (run.task_kind != ConversationRun.TaskKind.QA or not getattr(user, 'is_authenticated', False)
             or not getattr(user, 'is_active', False)):
         return None
@@ -452,12 +453,13 @@ def continuation_target(user, run):
 
     def same_scope(previous):
         return (previous.content_retired_at is None and previous.task_kind == run.task_kind
+                and (not previous.looked_up or evidence_reuse.local_endpoint(run.model_configuration.get('endpoint', '')))
                 and previous.scope_mode == run.scope_mode and previous.temporal_mode == run.temporal_mode
                 and previous.query_as_of == run.query_as_of
                 and previous.applicability_context == run.applicability_context
                 and _retry_scope(previous) == scope)
 
-    for previous in owned.order_by('-pk')[:4]:
+    for previous in history_lookup.with_lookups(owned.order_by('-pk'))[:4]:
         if not same_scope(previous):
             return None
         if previous.status == ConversationRun.Status.CANCELLED and not _retry_interrupted(previous):
@@ -470,15 +472,31 @@ def continuation_target(user, run):
         if context == {'action': 'recall_previous_question'}:
             continue
         replacement = _replacement_goal(previous)
+        if previous.looked_up and not replacement and context is None:
+            try:
+                selected = history_lookup.restore(user, previous, required=True)
+            except PermissionError:
+                return None
+            if selected.action not in ('redo', 'adapt'):
+                continue
+            replacement = selected.goal(previous.question)
         if context is not None and not replacement:
             if (not isinstance(context, dict) or set(context) != {'action', 'anchor_run_id'}
                     or context['action'] != 'continue_previous' or type(context['anchor_run_id']) is not int
                     or not 0 < context['anchor_run_id'] < previous.pk):
                 return None
-            previous = owned.filter(pk=context['anchor_run_id']).first()
+            previous = history_lookup.with_lookups(owned.filter(pk=context['anchor_run_id'])).first()
             if previous is None or not same_scope(previous):
                 return None
             replacement = _replacement_goal(previous)
+            if previous.looked_up and not replacement:
+                try:
+                    selected = history_lookup.restore(user, previous, required=True)
+                except PermissionError:
+                    return None
+                if selected.action not in ('redo', 'adapt'):
+                    return None
+                replacement = selected.goal(previous.question)
         elif (previous.status == ConversationRun.Status.COMPLETED and previous.answer == REFUSAL
               and not previous.citations
               and (previous.scope_snapshot.get('routing') or {}).get('prompt_version') == 'workspace-route/v1'
@@ -561,6 +579,7 @@ def _memory_turn(content, remaining, *, latest):
 def continuation_memory(user, run, *, before_routing=False):
     """模型输入保留最近四轮，长答保留原问、要点节选及首尾。来源失效时整轮丢弃。"""
     from .continuation import resumed_supplements
+    from . import evidence_reuse, history_lookup
 
     parent = Conversation.objects.filter(pk=run.conversation_id, owner=user, deleted_at__isnull=True)
     if not parent.exists():
@@ -570,11 +589,13 @@ def continuation_memory(user, run, *, before_routing=False):
     remaining = 6000
     library_ids = run_library_ids(run, require_selected=not before_routing)
     version_ids = run_version_ids(run)
-    recent = list(run.conversation.runs.filter(
-        pk__lt=run.pk, status=ConversationRun.Status.COMPLETED).order_by('-pk')[:4])
+    recent = list(history_lookup.with_lookups(run.conversation.runs.filter(
+        pk__lt=run.pk, status=ConversationRun.Status.COMPLETED)).order_by('-pk')[:4])
     links = continuation_links(recent)
     for previous in recent:
         if previous.status != ConversationRun.Status.COMPLETED:
+            continue
+        if previous.looked_up and not evidence_reuse.local_endpoint(run.model_configuration.get('endpoint', '')):
             continue
         # Different temporal scopes must not silently donate old conclusions.
         if previous.temporal_mode != run.temporal_mode or previous.query_as_of != run.query_as_of:
@@ -607,6 +628,12 @@ def continuation_memory(user, run, *, before_routing=False):
             | Q(event_type__in=BUSINESS_ACTIVITY_EVENTS, payload__status='ok')).exists()
         goal = previous.question
         supplements = []
+        if previous.looked_up:
+            try:
+                selected = history_lookup.restore(user, previous, required=True)
+            except PermissionError:
+                continue
+            goal = selected.goal(previous.question)
         if anchor := links.get(previous.pk):
             original = continuation_target(user, previous)
             if not original or original[0] != anchor['anchor_run_id']:

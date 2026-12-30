@@ -269,7 +269,7 @@ docker compose exec -T web python /app/deploy/entry.py status
 
 <a id="read-pages"></a>
 
-#### 可选的网页正文读取（main）
+#### 可选的网页正文读取（v0.5.3）
 
 **默认关闭。** 这一步会让应用服务器直接访问公开网站。只想看搜索摘要的话，到上一步即可。需要核对原文时，先确认允许对外查询 DNS 和访问公网 HTTPS，再将以下配置合入仓库外的 Compose 覆盖文件，保留前面设置的搜索地址和其他环境变量。
 
@@ -321,11 +321,13 @@ docker compose exec -T web python /app/deploy/entry.py status
 
 <a id="upgrade"></a>
 
-### 升级到当前 main
+### 升级到 v0.5.3 或当前 main
 
 **升级前**，先记录当前 Git 版本、镜像和配置，在停止写入后完整备份卷及实例密钥。尤其要一起保护 `postgres`、`vectors`、`runtime`、`instance`、`anchors`、`signer`、`db-auth`、`redis-auth` 和 `https`。另行备份自己的模型、解析配置与密钥。不要使用 `down -v`。确认具有可恢复备份后再更新。
 
-沿用现有 Compose 项目名、`COMPOSE_FILE` 和仓库外的配置。在 `main` 分支执行以下命令。Compose 的 `migrate` 服务会先执行 Django 迁移，包括 [0016 独立证据表](../backend/conversation/migrations/0016_evidence_receipt.py)。旧对话不会补写证据摘要，缺少可靠记录时仍需按当前权限查证。
+沿用现有 Compose 项目名、`COMPOSE_FILE` 和仓库外的配置。以下命令面向跟踪 `main` 的安装。若要固定在正式版，先确认工作区干净，再将第一行替换为 `git fetch origin tag v0.5.3` 和 `git switch --detach v0.5.3`，然后继续执行 Compose 命令。Compose 的 `migrate` 服务会先执行 Django 迁移，包括 [0016 独立证据表](../backend/conversation/migrations/0016_evidence_receipt.py)。旧对话不会补写证据摘要，缺少可靠记录时仍需按当前权限查证。
+
+全会话查询要求工作台通过回环 IP 调用 HTTP 模型。默认的 `chat` 是另一个容器，直接改成 `127.0.0.1` 会指向工作台自己。请保留可用的服务地址，并按[后端说明](../backend/README.md#verification)核对功能范围。
 
 ```bash
 git pull --ff-only

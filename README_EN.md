@@ -31,7 +31,7 @@
 
 **MCP RAG Agent** brings document search, streamed answers and an interactive knowledge graph into one workspace. Start with a browser demo or run the full stack on one machine. You create the administrator, choose the models and control which files each user can search.
 
-**[New on main · Resume interrupted work, check calculations and trace quotes](#whats-new)** · [Stable release v0.5.2](https://github.com/Wyatt-Happy/mcp-rag-agent/releases/tag/v0.5.2) · [128 GB deployment](docs/DEPLOY_128GB_EN.md)
+**[v0.5.3 · Faster, more accurate retrieval and answers](#whats-new)** · [Release notes](https://github.com/Wyatt-Happy/mcp-rag-agent/releases/tag/v0.5.3) · [128 GB deployment](docs/DEPLOY_128GB_EN.md)
 
 <a id="preview"></a>
 
@@ -126,9 +126,27 @@ The green **当前启用** (active) badge in the saved embedding models list ide
 
 <a id="whats-new"></a>
 
-## On main · Resume a task and check the numbers and sources
+## v0.5.3 · Faster, more accurate retrieval and answers
 
 > **Upgrading an existing installation?** Back up first, then apply [`conversation.0016_evidence_receipt`](backend/conversation/migrations/0016_evidence_receipt.py). Compose runs migrations on a fresh install. See the [upgrade guide](docs/DEPLOY_128GB_EN.md#upgrade) to verify an existing deployment. The browser demo still uses simulated conversations.
+
+### Find the original message in a long conversation
+
+> Who first suggested meeting at the north gate? Where did we move it? Quote my original message.
+
+The workspace can search messages you still have access to in the current conversation by speaker, position, phrase or topic. It distinguishes the first written mention from later retellings and checks subsequent corrections. For an exact quote, the server can return the matching message directly. When you ask to redo a task, it can retrieve the original request and check what changed.
+
+Topic searches can make several model calls as they work through long conversations in batches. This feature requires staged automatic Q&A with an HTTP model reachable at a loopback IP. The default Compose service name `chat` does not qualify. See [backend configuration and permissions](backend/README.md#verification).
+
+### Where retrieval saves work
+
+| Scenario | Change | Isolated comparison |
+| --- | --- | --- |
+| One eligible library and a plan that already calls for retrieval | Skip a redundant library selection | 4 pairs. Median completion time fell from 5.92 s to 5.11 s |
+| Two libraries with the same embedding configuration | Compute one query vector per request and check each library's permissions separately | 4 pairs. Embedding calls fell from 2 to 1 per request. Median completion time went from 5.20 s to 5.51 s |
+| A long parent passage | Give the matched clause and its source priority over surrounding text during reranking | 12 pairs. The target clause ranked first and was cited in 12 cases, up from 6. Median completion time fell from 7.62 s to 6.20 s |
+
+These small comparisons used the same underlying implementation with synthetic questions, fixed candidates and live model services in isolation. Timings run from the end of planning to answer completion and include test forwarding overhead. They exclude live vector database latency. Fewer embedding calls save computation, but generation time still affects the whole request.
 
 ### When does one fewer box change the cheaper option?
 
@@ -175,7 +193,7 @@ The workspace checks current access, the file version, the parse result and the 
 
 **Streaming handles incomplete answers more gracefully.** The workspace recognizes draft markers split across chunks. If a model finishes normally with only a marked draft, the workspace can recheck permissions and ask once more for a visible answer using the evidence it already has. This avoids running the tools again.
 
-These changes are on `main`, alongside [multi-step answers from v0.5.2](#multi-step). Search and page reading both start off. To try the example, configure your own SearXNG instance in the full workspace, enable search as an administrator and opt into page reading separately on the server. The browser demo never visits these sites.
+v0.5.3 retains [multi-step answers from v0.5.2](#multi-step). Search and page reading both start off. To try the example, configure your own SearXNG instance in the full workspace, enable search as an administrator and opt into page reading separately on the server. The browser demo never visits these sites.
 
 <a id="multi-step"></a>
 
@@ -191,7 +209,7 @@ These changes are on `main`, alongside [multi-step answers from v0.5.2](#multi-s
 
 Ask just “Which variety did we choose?” and a successfully completed single answer folds its progress into an expandable summary. Older conversations remain readable. Previewing a citation still requires current access to the source.
 
-To try this example, use the [full workspace](docs/DEPLOY_128GB_EN.md) with your own models and documents. The browser demo uses simulated conversations. The v0.5.1 to v0.5.2 upgrade required no schema changes. The current `main` branch requires the migration in the [upgrade guide](docs/DEPLOY_128GB_EN.md#upgrade).
+To try this example, use the [full workspace](docs/DEPLOY_128GB_EN.md) with your own models and documents. The browser demo uses simulated conversations. The v0.5.1 to v0.5.2 upgrade required no schema changes. Upgrading to v0.5.3 requires the migration in the [upgrade guide](docs/DEPLOY_128GB_EN.md#upgrade).
 
 ## v0.5.1 · More natural replies and better source checks
 
