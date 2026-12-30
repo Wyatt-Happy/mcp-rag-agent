@@ -52,6 +52,7 @@ class HTTPRerankClient(HTTPModelClient):
 
         watcher = Thread(target=watch_execution, name='mra-rerank-transport', daemon=True)
         watcher.start()
+        response = None
         try:
             if cancelled is not None and cancelled.is_set():
                 raise RuntimeError('rerank_cancelled')
@@ -60,6 +61,9 @@ class HTTPRerankClient(HTTPModelClient):
             raw = response.read(MAX_RERANK_RESPONSE_BYTES + 1)
             if interruption():
                 raise RuntimeError(interruption())
+            response.close()
+            transport.release(response)
+            response = None
         except (http.client.HTTPException, OSError, ValueError):
             raise RuntimeError(interruption() or 'rerank_upstream_unavailable') from None
         except RuntimeError as error:
@@ -68,6 +72,8 @@ class HTTPRerankClient(HTTPModelClient):
             raise RuntimeError(code) from None
         finally:
             stop.set()
+            if response is not None:
+                response.close()
             transport.close()
             watcher.join(timeout=.2)
         try:

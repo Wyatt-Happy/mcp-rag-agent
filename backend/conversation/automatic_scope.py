@@ -560,19 +560,40 @@ def route_automatic_scope(user, run, client, *, disconnected=None, question=None
         if version_ids is not None:
             versions = versions.filter(pk__in=version_ids)
         planned_libraries = sorted(set(versions.values_list('document__knowledge_base_id', flat=True)))
-    catalog = []
-    for library_id in library_ids:
-        versions = visible_file_versions(user, purpose='qa').filter(document__knowledge_base_id=library_id)
-        if version_ids is not None:
-            versions = versions.filter(pk__in=version_ids)
-        names = list(versions.order_by('pk').values_list(
-                'document__name', flat=True)[:bounds['catalog_files_per_library']])
-        catalog.append({'knowledge_base_id': library_id,
-                        'files': [name[:bounds['catalog_name_character_limit']] for name in names]})
+    conversational = run.task_kind == 'qa' and planned_context is None
+    # When the structured planner already resolved conversation context and at
+    # most one authorized library (or all libraries already bound by explicit
+    # document versions) is in scope, routing cannot change the selection.
+    if (not conversational and len(library_ids) <= bounds['selected_limit']
+            and (len(library_ids) <= 1 or set(planned_libraries) == set(library_ids))):
+        routing = {'model_revision': 'not_used', 'prompt_version': 'workspace-route-single/v1',
+                   'rule_version': 'workspace-route-rule/v1', 'bounds_version': bounds['version'],
+                   'fallback_reason': ''}
+        return _commit_automatic_scope(user, run, sorted(library_ids),
+                                       routing, context=context)
+    # Fetch visible file samples in one query instead of N+1 per-library queries.
+    names_by_library = {library_id: [] for library_id in library_ids}
+    per_library = bounds['catalog_files_per_library']
+    name_limit = bounds['catalog_name_character_limit']
+    all_versions = visible_file_versions(user, purpose='qa').filter(document__knowledge_base_id__in=library_ids)
+    if version_ids is not None:
+        all_versions = all_versions.filter(pk__in=version_ids)
+    filled = 0
+    target_libraries = len(library_ids)
+    for kb_id, name in all_versions.order_by('pk').values_list('document__knowledge_base_id', 'document__name').iterator(chunk_size=256):
+        bucket = names_by_library.get(kb_id)
+        if bucket is None or len(bucket) >= per_library:
+            continue
+        bucket.append(name[:name_limit])
+        if len(bucket) == per_library:
+            filled += 1
+            if filled >= target_libraries:
+                break
+    catalog = [{'knowledge_base_id': library_id, 'files': names_by_library[library_id]}
+               for library_id in library_ids]
     directory = json.dumps(catalog, ensure_ascii=False, separators=(',', ':'))
     if len(directory) > bounds['directory_character_limit']:
         raise RuntimeError('routing_scope_too_large')
-    conversational = run.task_kind == 'qa' and planned_context is None
     prompt = scope_route_prompt(question if question is not None else run.question, catalog,
                                 previous_question=continuation[1] if continuation else None,
                                 conversational=conversational)

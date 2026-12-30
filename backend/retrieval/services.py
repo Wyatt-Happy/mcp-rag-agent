@@ -10,7 +10,7 @@ from datetime import date, datetime
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, wait
 from itertools import islice
-from threading import BoundedSemaphore, Event, Thread
+from threading import BoundedSemaphore, Event, Lock, Thread
 from time import monotonic
 
 from django.conf import settings
@@ -980,6 +980,79 @@ RERANK_CANDIDATES = 140
 RERANK_DOCUMENT_CHARS = 4000
 
 
+def _truncate_rerank_document(search_text, chunk_text, max_chars=RERANK_DOCUMENT_CHARS):
+    """Keep document identity headers and child chunk text intact under max_chars.
+
+    search_text prepends file/section/parent context ahead of chunk.text.
+    Slicing from the left alone drops the actual child clause whenever parent
+    context exceeds max_chars; preserve identity lines + tail chunk_text instead.
+    """
+    if len(search_text) <= max_chars:
+        return search_text
+    body = (chunk_text or '').strip()
+    if not body or not search_text.endswith(body):
+        return search_text[:max_chars]
+    prefix = search_text[:-len(body)].rstrip('\n')
+    if len(body) >= max_chars:
+        return body[:max_chars]
+    lines = prefix.split('\n') if prefix else []
+    identity = []
+    parents = []
+    for line in lines:
+        if line.startswith(('文件：', '版本：', '标准编号：', '章节：', '表头：', '结构上下文：')):
+            identity.append(line)
+        else:
+            parents.append(line)
+    header = '\n'.join(identity)
+    # Reserve space for the verbatim child chunk first, then identity headers,
+    # then as much parent context as still fits within max_chars.
+    remaining = max_chars - len(body) - 1
+    if remaining <= 0:
+        return body[:max_chars]
+    if header:
+        if len(header) >= remaining:
+            return header[:remaining] + '\n' + body
+        remaining -= len(header) + 1
+    parent_block = '\n'.join(parents)
+    parts = [p for p in (header, parent_block[:remaining] if parent_block and remaining > 0 else '', body) if p]
+    return '\n'.join(parts)
+
+
+class _SharedQueryVectors:
+    """Request-scoped single-flight cache sharing one query embedding across fanout branches."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._entries = {}
+
+    def get_or_compute(self, key, compute):
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                entry = {'event': Event(), 'vector': None, 'error': None}
+                self._entries[key] = entry
+                owner = True
+            else:
+                owner = False
+        if not owner:
+            entry['event'].wait()
+            if entry['error'] is not None:
+                raise entry['error']
+            return list(entry['vector'])
+        try:
+            vector = compute()
+            entry['vector'] = list(vector)
+            return list(vector)
+        except BaseException as exc:
+            entry['error'] = exc
+            with self._lock:
+                if self._entries.get(key) is entry:
+                    del self._entries[key]
+            raise
+        finally:
+            entry['event'].set()
+
+
 def _configured_reranker(*, search_text_by_chunk=None, deadline=None, cancelled=None, validate_batch=None):
     """The bound rerank model as a search reranker, or None when none is bound.
 
@@ -1009,7 +1082,8 @@ def _configured_reranker(*, search_text_by_chunk=None, deadline=None, cancelled=
             text = search_text_by_chunk.get(chunk.pk) or chunk.text.strip() or chunk.chunk_id
             # Atomic equations must not lose their denominator/conditions. The
             # same immutable projection is still used; only its slice is removed.
-            documents.append(text if has_formula(chunk) else text[:RERANK_DOCUMENT_CHARS])
+            documents.append(text if has_formula(chunk) else _truncate_rerank_document(
+                text, chunk.text, RERANK_DOCUMENT_CHARS))
         def validate(rows, budget):
             _check_retrieval_deadline(budget, cancelled)
             try:
@@ -1532,7 +1606,8 @@ def search(user, query, limit=20, *, knowledge_base_ids=None, project_ids=None,
            content_category=None, as_of=None, version=None, embedder=None,
            reranker=None, applicable_project_ids=None, region_code=None,
            purpose_code=None, deadline=None, cancelled=None, version_ids=None,
-           _candidate_only=False, _document_focus_ids=None, _workbook_record=None, _workbook_rule=False):
+           _candidate_only=False, _document_focus_ids=None, _workbook_record=None, _workbook_rule=False,
+           _shared_query_vectors=None):
     """Query the authorized readable Milvus generations after current source filtering."""
     if (not isinstance(query, str) or not query.strip() or type(limit) is not int
             or not 0 < limit <= 100):
@@ -1638,13 +1713,19 @@ def search(user, query, limit=20, *, knowledge_base_ids=None, project_ids=None,
         queried_generations.append(generation)
         key = (generation.embedding_version, generation.embedding_dimension)
         if key not in generation_vectors:
-            provider = generation_embedder(generation, input_type='query',
-                deadline=deadline, cancelled=cancelled) if generation.embedding_configuration else embedder
-            try:
+            def _compute_query_vector():
+                provider = generation_embedder(generation, input_type='query',
+                    deadline=deadline, cancelled=cancelled) if generation.embedding_configuration else embedder
                 # Only the original question goes to Gemma. Graph/alias names
                 # are current-scope lexical expansion inside the local engine.
-                generation_vectors[key] = checked_vector(
-                    _safe_embedding(provider, query), generation.embedding_dimension)
+                return checked_vector(_safe_embedding(provider, query), generation.embedding_dimension)
+
+            try:
+                if _shared_query_vectors is not None and generation.embedding_configuration:
+                    generation_vectors[key] = _shared_query_vectors.get_or_compute(
+                        (key, query), _compute_query_vector)
+                else:
+                    generation_vectors[key] = _compute_query_vector()
             except (ValueError, TypeError, RuntimeError):
                 raise EmbeddingPipelineError('Index embedding service unavailable') from None
         validate_generation_configuration(generation)
@@ -1881,14 +1962,17 @@ def _fanout_error_code(error):
 
 
 def _run_search_branch(future, searcher, user, query, knowledge_base_id, options,
-                       deadline, cancelled, global_slots, request_slots):
+                       deadline, cancelled, global_slots, request_slots,
+                       shared_query_vectors=None):
     """Each worker owns and closes its database connection and capacity slots."""
     try:
         if not future.set_running_or_notify_cancel():
             return
         _check_retrieval_deadline(deadline, cancelled)
+        branch_options = ({**options, '_shared_query_vectors': shared_query_vectors}
+                          if searcher is _search_without_rerank and shared_query_vectors is not None else options)
         rows = searcher(user, query, knowledge_base_ids=[knowledge_base_id],
-                        deadline=deadline, cancelled=cancelled, **options)
+                        deadline=deadline, cancelled=cancelled, **branch_options)
         _check_retrieval_deadline(deadline, cancelled)
         maximum = RERANK_CANDIDATES if searcher is _search_without_rerank else options['limit']
         if (not isinstance(rows, (list, tuple)) or len(rows) > maximum
@@ -1917,6 +2001,7 @@ def _parallel_branch_results(user, query, allowed, searchers, options, max_paral
     total_deadline = monotonic() + total_timeout_seconds
     global_slots = _FANOUT_SLOTS
     request_slots = BoundedSemaphore(max_parallel)
+    shared_query_vectors = _SharedQueryVectors() if len(allowed) > 1 else None
     try:
         while pending or running:
             _check_retrieval_deadline(None, request_cancelled)
@@ -1941,7 +2026,7 @@ def _parallel_branch_results(user, query, allowed, searchers, options, max_paral
                 running[future] = (knowledge_base_id, deadline, cancelled)
                 worker = Thread(target=_run_search_branch,
                     args=(future, searcher, user, query, knowledge_base_id, options,
-                          deadline, cancelled, global_slots, request_slots), daemon=True,
+                          deadline, cancelled, global_slots, request_slots, shared_query_vectors), daemon=True,
                     name='mra-search-branch')
                 try:
                     worker.start()

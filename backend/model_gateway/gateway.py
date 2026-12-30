@@ -11,6 +11,7 @@ import socket
 import ssl
 import urllib.error
 import urllib.request
+from collections import deque
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -396,6 +397,62 @@ def _stream_error(code, *, retryable, requires_progress=False):
     return error
 
 
+_KEEP_ALIVE_POOL_MAX_PER_KEY = 4
+_KEEP_ALIVE_POOL_IDLE_TTL = 15.0
+_KEEP_ALIVE_POOL_LOCK = Lock()
+_KEEP_ALIVE_POOL: dict[tuple[str, str, int | None], deque[tuple[float, http.client.HTTPConnection]]] = {}
+
+
+def _acquire_pooled_connection(key):
+    now = monotonic()
+    with _KEEP_ALIVE_POOL_LOCK:
+        bucket = _KEEP_ALIVE_POOL.get(key)
+        while bucket:
+            expires_at, conn = bucket.pop()
+            if (expires_at > now and conn.sock is not None
+                    and getattr(conn, '_HTTPConnection__state', None) == http.client._CS_IDLE):
+                return conn
+            try:
+                conn.close()
+            except OSError:
+                pass
+    return None
+
+
+def _release_pooled_connection(key, conn):
+    now = monotonic()
+    evicted = None
+    with _KEEP_ALIVE_POOL_LOCK:
+        bucket = _KEEP_ALIVE_POOL.setdefault(key, deque())
+        while bucket and bucket[0][0] <= now:
+            _, stale = bucket.popleft()
+            try:
+                stale.close()
+            except OSError:
+                pass
+        if len(bucket) >= _KEEP_ALIVE_POOL_MAX_PER_KEY:
+            _, evicted = bucket.popleft()
+        bucket.append((now + _KEEP_ALIVE_POOL_IDLE_TTL, conn))
+    if evicted is not None:
+        try:
+            evicted.close()
+        except OSError:
+            pass
+
+
+def _clear_connection_pool():
+    with _KEEP_ALIVE_POOL_LOCK:
+        buckets = list(_KEEP_ALIVE_POOL.values())
+        _KEEP_ALIVE_POOL.clear()
+    for bucket in buckets:
+        while bucket:
+            _, conn = bucket.popleft()
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
 class _StreamTransport:
     """Own the socket even while headers/body are blocked, so close wakes I/O."""
 
@@ -405,48 +462,94 @@ class _StreamTransport:
         self.lock = Lock()
         self.connection = None
         self.socket = None
+        self._pool_key = None
 
     def open(self, url, payload, headers, timeout, *, response_socket=None):
         parsed = urlparse(url)
         connection_type = (_PrivateHTTPSConnection if parsed.scheme == 'https'
                            else _PrivateHTTPConnection)
-        connect_timeout = (timeout if parsed.scheme == 'https'
-            and _public_model_origin_allowed(parsed.hostname,
-                443 if parsed.port is None else parsed.port) else min(1, timeout))
-        connection = connection_type(parsed.hostname, parsed.port, timeout=connect_timeout)
-        connection.cancelled = self.closed
+        is_public = (parsed.scheme == 'https'
+                     and _public_model_origin_allowed(
+                         parsed.hostname, 443 if parsed.port is None else parsed.port))
+        connect_timeout = timeout if is_public else min(1, timeout)
+        pool_key = (parsed.scheme, parsed.hostname, parsed.port)
         if response_socket is None:
             read_timeout = None if self.native_generation else timeout
             response_socket = lambda sock: _StreamResponseSocket(sock, read_timeout, self.closed)
-        connection.response_class = lambda sock, **options: http.client.HTTPResponse(
+        response_factory = lambda sock, **options: http.client.HTTPResponse(
             response_socket(sock), **options)
-        with self.lock:
-            if self.closed.is_set():
-                raise RuntimeError('model_stream_cancelled')
-            self.connection = connection
-        try:
-            connection.connect()
+
+        for attempt in range(2):
+            pooled = _acquire_pooled_connection(pool_key) if attempt == 0 else None
+            reused = pooled is not None
+            connection = pooled if reused else connection_type(
+                parsed.hostname, parsed.port, timeout=connect_timeout)
+            connection.cancelled = self.closed
+            connection.response_class = response_factory
             with self.lock:
-                self.socket = connection.sock
                 if self.closed.is_set():
+                    if reused:
+                        connection.close()
                     raise RuntimeError('model_stream_cancelled')
-                self.socket.settimeout(timeout)
-            connection.request('POST', parsed.path or '/', body=payload,
-                               headers=headers)
-            response = connection.getresponse()
-            if not 200 <= response.status < 300:
-                temporary = response.status in {408, 425, 429, 500, 502, 503, 504}
-                failure = _stream_error('model_upstream_unavailable', retryable=temporary)
-                failure.status_code = response.status
-                response.close()
-                raise failure
-            return response
-        except (http.client.HTTPException, OSError) as error:
-            raise _stream_error('model_upstream_unavailable', retryable=(
-                not self.closed.is_set() and not isinstance(error, ssl.SSLCertVerificationError))) from error
-        except BaseException:
-            self.close()
-            raise
+                self.connection = connection
+                self.socket = connection.sock if reused else None
+                self._pool_key = pool_key
+            try:
+                if not reused:
+                    connection.connect()
+                with self.lock:
+                    self.socket = connection.sock
+                    if self.closed.is_set():
+                        raise RuntimeError('model_stream_cancelled')
+                    self.socket.settimeout(timeout)
+                connection.request('POST', parsed.path or '/', body=payload,
+                                   headers=headers)
+                response = connection.getresponse()
+                if not 200 <= response.status < 300:
+                    temporary = response.status in {408, 425, 429, 500, 502, 503, 504}
+                    failure = _stream_error('model_upstream_unavailable', retryable=temporary)
+                    failure.status_code = response.status
+                    response.close()
+                    raise failure
+                return response
+            except (http.client.RemoteDisconnected, http.client.BadStatusLine,
+                    BrokenPipeError, ConnectionResetError):
+                with self.lock:
+                    self.connection = None
+                    self.socket = None
+                try:
+                    connection.close()
+                except OSError:
+                    pass
+                if reused and attempt == 0 and not self.closed.is_set():
+                    continue
+                raise _stream_error('model_upstream_unavailable', retryable=not self.closed.is_set()) from None
+            except (http.client.HTTPException, OSError) as error:
+                raise _stream_error('model_upstream_unavailable', retryable=(
+                    not self.closed.is_set() and not isinstance(error, ssl.SSLCertVerificationError))) from error
+            except BaseException:
+                self.close()
+                raise
+
+    def release(self, response):
+        """Return a cleanly drained, uncancelled keep-alive socket to the pool."""
+        if (response is None or self.closed.is_set() or response.will_close
+                or not response.isclosed()):
+            return False
+        with self.lock:
+            if self.closed.is_set() or self.connection is None or self._pool_key is None:
+                return False
+            conn = self.connection
+            if (conn.sock is None
+                    or getattr(conn, '_HTTPConnection__state', None) != http.client._CS_IDLE):
+                return False
+            pool_key = self._pool_key
+            self.connection = None
+            self.socket = None
+            self._pool_key = None
+        conn.cancelled = None
+        _release_pooled_connection(pool_key, conn)
+        return True
 
     def close(self):
         self.closed.set()
@@ -682,7 +785,9 @@ class HTTPModelClient(_PrivateModelEndpoint):
                 scope = stop.transport() if stop is not None else closing(_StreamTransport(native_generation=True))
                 with scope as transport:
                     with self._request(payload, transport=transport, chat=chat) as response:
-                        return response.read()
+                        data = response.read()
+                    transport.release(response)
+                    return data
             with self._request(payload, chat=chat) as response:
                 raw = response.read(MAX_RESPONSE_BYTES + 1)
                 if len(raw) > MAX_RESPONSE_BYTES:
@@ -899,7 +1004,16 @@ class HTTPModelClient(_PrivateModelEndpoint):
             raise _stream_error('model_upstream_unavailable', retryable=(
                 not transport.closed.is_set() and not isinstance(error, UnicodeDecodeError))) from error
         finally:
+            if completed and not transport.closed.is_set() and not response.will_close:
+                try:
+                    # Drain any trailing chunked terminator (0\r\n\r\n) so the socket returns to IDLE.
+                    if not response.isclosed():
+                        response.read(256)
+                except (OSError, http.client.HTTPException):
+                    pass
             response.close()
+            if completed:
+                transport.release(response)
 
 
 def default_client():

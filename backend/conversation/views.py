@@ -10,7 +10,7 @@ from threading import Event, Lock
 from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.core.handlers.asgi import ASGIRequest
-from django.db import OperationalError
+from django.db import OperationalError, close_old_connections, connection
 
 from django.http import HttpResponse, JsonResponse, StreamingHttpResponse
 from django.views.decorators.csrf import csrf_protect
@@ -98,6 +98,16 @@ def _event_block(event, payload=None):
             + '\n\n')
 
 
+def _allow_concurrent_stream_threads():
+    """Avoid thread_sensitive=True head-of-line blocking outside in-memory SQLite."""
+    db = getattr(settings, 'DATABASES', {}).get('default', {})
+    engine = str(db.get('ENGINE', ''))
+    name = str(db.get('NAME', ''))
+    if 'sqlite' in engine and (name == ':memory:' or 'mode=memory' in name):
+        return False
+    return not getattr(connection, 'in_atomic_block', False)
+
+
 class _AsyncEventStream:
     """逐事件跨同步ORM边界，关闭与读取串行，避免完整响应缓存。"""
     def __init__(self, stream, disconnected=None, *, actor=None):
@@ -106,34 +116,43 @@ class _AsyncEventStream:
         self.stream = stream
         self.lock = Lock()
         self.disconnected = disconnected if disconnected is not None else Event()
+        self._thread_sensitive = not _allow_concurrent_stream_threads()
 
     def _next(self):
         with self.lock:
             if self.disconnected.is_set():
                 return None
-            if self.qa_template is not None:
-                from documents.workspace import reuse_qa_query
-                with reuse_qa_query(self.qa_template.actor, template=self.qa_template):
-                    return next(self.stream, None)
-            return next(self.stream, None)
+            try:
+                if self.qa_template is not None:
+                    from documents.workspace import reuse_qa_query
+                    with reuse_qa_query(self.qa_template.actor, template=self.qa_template):
+                        return next(self.stream, None)
+                return next(self.stream, None)
+            finally:
+                if not self._thread_sensitive:
+                    close_old_connections()
 
     async def __aiter__(self):
         try:
             while True:
-                event = await sync_to_async(self._next, thread_sensitive=True)()
+                event = await sync_to_async(self._next, thread_sensitive=self._thread_sensitive)()
                 if event is None:
                     return
                 yield event
         finally:
             self.disconnected.set()
-            await sync_to_async(self.close, thread_sensitive=True)()
+            await sync_to_async(self.close, thread_sensitive=self._thread_sensitive)()
 
     def close(self):
         # Signal the HTTP poll before waiting for the synchronous iterator's
         # lock, otherwise disconnect would wait for the next upstream token.
         self.disconnected.set()
         with self.lock:
-            self.stream.close()
+            try:
+                self.stream.close()
+            finally:
+                if not self._thread_sensitive:
+                    close_old_connections()
 
 
 class _SyncEventStream(_AsyncEventStream):
